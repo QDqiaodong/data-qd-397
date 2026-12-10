@@ -8,3 +8,33 @@ Python 3.11 with standard-library SQLite. The synthetic demo places two aligned 
 python3 -B -m unittest -v
 python3 -B demo.py
 ```
+
+## Shared media and online shrink
+
+Pass a caller-owned media object implementing `size()`, `read_at(offset, size)`,
+`write_at(offset, data)`, `sync()`, and `resize(size)`:
+
+```python
+arena = Arena(path, 18, media=media)
+with arena.batch() as tx:
+    movable = tx.reserve("analysis", 2, alignment=2, movable=True)
+
+with arena.borrow(movable.token) as extent:
+    media.write_at(extent.start * 256 * 1024, data)
+
+arena.shrink(12)
+```
+
+Blocks are 256 KiB. Media mode accepts 1–64 blocks and at most six committed
+movable extents. Fixed claims never move; a claim with an active
+`Arena.borrow` is pinned at its current address. `shrink(target_blocks)`
+finds an exhaustive aligned layout, relocates blocks through slots already
+inside the medium, records a small SQLite operation journal, commits the new
+catalog/capacity before truncating the media, and finishes journal recovery
+when a new `Arena(..., media=...)` is opened. A stale `Extent` from before a
+move is rejected by `release()` with `KeyError`; releasing a currently borrowed
+claim raises `Borrowed`.
+
+`FileMedia` is a small real-file implementation of the media protocol.
+Without `media`, `Arena(path, blocks)` retains the original metadata-only
+behavior.
