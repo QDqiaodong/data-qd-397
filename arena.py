@@ -8,10 +8,14 @@ require a full-copy staging file.
 
 from __future__ import annotations
 
+import errno
 import heapq
 import json
 import os
+import select
+import socket
 import sqlite3
+import struct
 import threading
 import time
 import uuid
@@ -19,7 +23,7 @@ import zlib
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 BLOCK_SIZE = 256 * 1024
 MAX_MEDIA_BLOCKS = 64
@@ -29,6 +33,19 @@ MAX_MANAGED_EXTENTS = 6
 MAX_SNAPSHOTS = 2
 MAX_OLD_BLOCKS = 3
 _JOB_ID = 1
+
+# Wire format for one exclusive-borrow delivery over a dedicated Unix stream
+# socket.  The frame is a big-endian uint32 length followed by one JSON object.
+_OFFER_FORMAT = "arena-offer/1"
+_OFFER_FRAME_MAX = 1 << 20
+_OFFER_WATCH_INTERVAL = 0.2
+
+# Sender-side channels of deliveries created inside this process, shared by
+# every Arena instance on the host process.  Keyed by the globally unique
+# delivery id so a release issued through a sibling Arena can still probe the
+# peer endpoint.  Durable occupancy itself lives in the catalog.
+_OFFER_CHANNELS: dict[str, Any] = {}
+_OFFER_CHANNELS_LOCK = threading.Lock()
 
 
 class NoSpace(ValueError):
@@ -187,6 +204,112 @@ def _process_starttime(pid: int) -> int:
         return int(after_comm[19])
     except (OSError, IndexError, ValueError):
         return 0
+
+
+def _process_stat(pid: int) -> tuple[str | None, int]:
+    """Return ``(state, starttime)`` from ``/proc/<pid>/stat``.
+
+    A killed child that has not been reaped is a zombie: ``kill(pid, 0)``
+    still succeeds for it, but its stat state is ``Z``.  Callers that need
+    prompt release after a receiver is killed therefore consult the state.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+        after_comm = raw[raw.rindex(b")") + 2:].split()
+        return after_comm[0].decode("ascii", "replace"), int(after_comm[19])
+    except (OSError, IndexError, ValueError):
+        return None, 0
+
+
+def _owner_is_gone(pid: int, starttime: int = 0) -> bool:
+    """True when ``pid`` no longer exists as a live process.
+
+    Zombies count as gone: their parent has not reaped them yet, but every
+    descriptor they owned is already closed and their leases must be
+    reclaimable immediately.
+    """
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    state, current_start = _process_stat(pid)
+    if state == "Z":
+        return True
+    if starttime and current_start and current_start != starttime:
+        # PID was recycled by a different process.
+        return True
+    return False
+
+
+def _socket_recv_exact(channel: Any, length: int) -> bytes:
+    """Read exactly ``length`` bytes from a stream socket.
+
+    A clean end of stream before any (or all) bytes arrive raises
+    :class:`EOFError`, matching the delivery protocol's empty-channel rule.
+    """
+    parts: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = channel.recv(remaining)
+        if not chunk:
+            raise EOFError("offer channel ended before the full delivery frame")
+        if len(chunk) > remaining:
+            chunk = chunk[:remaining]
+        parts.append(bytes(chunk))
+        remaining -= len(chunk)
+    return b"".join(parts)
+
+
+def _socket_peer_closed(channel: Any) -> bool | None:
+    """Probe a sender-side channel for peer shutdown without consuming data.
+
+    Returns ``True`` when the peer end has closed, ``False`` when the peer is
+    still connected (or the probe found no readable event), and ``None`` when
+    the socket cannot be probed (for example because the local caller already
+    closed it); the caller must treat ``None`` as inconclusive.
+    """
+    try:
+        fd = channel.fileno()
+    except Exception:
+        return None
+    if fd is None or fd < 0:
+        return None
+    try:
+        readable, _writable, _excepted = select.select([channel], [], [], 0.0)
+    except (OSError, ValueError):
+        return None
+    if not readable:
+        return False
+    try:
+        peek = channel.recv(1, socket.MSG_PEEK)
+    except OSError as exc:
+        if exc.errno == errno.EBADF:
+            return None
+        # A reset/aborted connection means the peer endpoint is gone.
+        return True
+    if peek == b"":
+        return True
+    # Unexpected reverse-traffic data: the peer is demonstrably alive.
+    return False
+
+
+def _socket_peer_cred(channel: Any) -> tuple[int, int]:
+    """Best-effort ``(pid, starttime)`` of the connected peer endpoint.
+
+    For a ``socketpair()`` whose ends are inherited by child processes the
+    credentials remain those of the process that created the pair, so this is
+    only one of several liveness signals.
+    """
+    try:
+        raw = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        pid, _uid, _gid = struct.unpack("3i", raw)
+        return int(pid), _process_starttime(int(pid))
+    except (OSError, struct.error, TypeError, ValueError):
+        return 0, 0
 
 
 # Per-block state codes in the rebuild state document.
@@ -1423,10 +1546,13 @@ class GuardedMedia:
 
 class Mutation:
     def __init__(self, db: sqlite3.Connection, blocks: int, *,
-                 history: Any = None) -> None:
+                 history: Any = None,
+                 offer_sweep: Callable[[sqlite3.Connection], set[int]] | None = None,
+                 ) -> None:
         self.db = db
         self.blocks = blocks
         self.history = history
+        self._offer_sweep = offer_sweep
 
     @staticmethod
     def lease_is_alive(pid: int, thread_id: int, starttime: int) -> bool:
@@ -1438,12 +1564,14 @@ class Mutation:
             return False
         except PermissionError:
             return True
+        state, current_starttime = _process_stat(int(pid))
+        # A killed child waiting to be reaped is a zombie; its descriptors are
+        # already closed and its lease must not pin the claim.
+        if state == "Z":
+            return False
         if starttime:
             try:
-                stat = Path(f"/proc/{pid}/stat").read_text()
-                after_comm = stat[stat.rindex(")") + 2:].split()
-                current_starttime = int(after_comm[19])
-                if current_starttime != starttime:
+                if current_starttime and current_starttime != starttime:
                     return False
             except (OSError, IndexError, ValueError):
                 pass
@@ -1467,6 +1595,8 @@ class Mutation:
                 "DELETE FROM borrow_leases WHERE lease_id=?",
                 [(lease_id,) for lease_id in stale_lease_ids],
             )
+        if self._offer_sweep is not None:
+            active |= self._offer_sweep(self.db)
         return active
 
     def reserve(self, owner: str, count: int, alignment: int = 1,
@@ -1583,6 +1713,9 @@ class Arena:
                 )
         self.blocks = 0
         self._recovered_old_blocks: int | None = None
+        # Process-wide registry of sender channels (see _OFFER_CHANNELS).
+        self._offer_channels = _OFFER_CHANNELS
+        self._offer_channels_lock = _OFFER_CHANNELS_LOCK
 
         with closing(self.connect()) as db:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
@@ -1672,9 +1805,49 @@ class Arena:
                     revision INTEGER NOT NULL,
                     PRIMARY KEY(view_id, token, block_index)
                 );
+                CREATE TABLE IF NOT EXISTS library_meta(
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS offer_borrows(
+                    delivery_id TEXT PRIMARY KEY,
+                    token INTEGER NOT NULL,
+                    lib_id TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    sent INTEGER NOT NULL DEFAULT 0,
+                    sender_pid INTEGER NOT NULL,
+                    sender_start INTEGER NOT NULL DEFAULT 0,
+                    peer_pid INTEGER NOT NULL DEFAULT 0,
+                    peer_start INTEGER NOT NULL DEFAULT 0,
+                    receiver_pid INTEGER NOT NULL DEFAULT 0,
+                    receiver_start INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    taken_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_offer_borrows_token
+                    ON offer_borrows(token);
                 """
             )
             self._migrate_claims(db)
+
+            # Every catalog directory has a durable identity.  A delivery wire
+            # message carries it so a receiver attached to a *different*
+            # directory library refuses the delivery even when that library
+            # happens to number its claims identically.
+            row = db.execute(
+                "SELECT value FROM library_meta WHERE key='lib_id'"
+            ).fetchone()
+            if row is None:
+                self._lib_id = uuid.uuid4().hex
+                db.execute(
+                    "INSERT OR IGNORE INTO library_meta(key, value) "
+                    "VALUES ('lib_id', ?)",
+                    (self._lib_id,),
+                )
+                row = db.execute(
+                    "SELECT value FROM library_meta WHERE key='lib_id'"
+                ).fetchone()
+            self._lib_id = str(row[0])
 
             requested = blocks
             if self.media is not None and requested is None:
@@ -2332,7 +2505,10 @@ class Arena:
         )
         with maintenance:
             db = self.connect()
-            mutation = Mutation(db, self.blocks, history=self.history)
+            mutation = Mutation(
+                db, self.blocks, history=self.history,
+                offer_sweep=self._sweep_offer_rows,
+            )
             try:
                 db.execute("BEGIN IMMEDIATE")
                 yield mutation
@@ -2404,6 +2580,12 @@ class Arena:
                             time.sleep(0.02)
                             continue
 
+                        if token in self._sweep_offer_rows(db):
+                            raise Borrowed(
+                                f"extent token {token} has an outstanding "
+                                "exclusive borrow delivery"
+                            )
+
                         db.execute(
                             "INSERT INTO borrow_leases(lease_id, token, pid, "
                             "thread_id, starttime, created_at) VALUES (?,?,?,?,?,?)",
@@ -2433,6 +2615,388 @@ class Arena:
                 # A crashed holder leaves a stale, PID-fenced row; shrink and
                 # release treat it as inactive.
                 pass
+
+    # ------------------------------------------------------------------
+    # Exclusive borrow delivery over a dedicated Unix stream socket.
+    #
+    # ``offer_borrow`` persists an ``offer_borrows`` row (the durable,
+    # cross-process occupancy), frames the current Extent plus this catalog's
+    # library identity over the caller-provided channel, and starts a daemon
+    # watcher that reaps a *pending* offer the instant the receiver end
+    # disappears while this sender process is alive.  ``take_borrow`` reads and
+    # validates the frame, atomically turns the pending row into a
+    # receiver-owned borrow lease, and removes both rows when the context
+    # exits.  Every process opening the same catalog sees the token as
+    # borrowed until one of those terminal events is observed.
+    # ------------------------------------------------------------------
+
+    def _require_offerable_media(self) -> None:
+        if self.media is None:
+            raise ValueError(
+                "offer_borrow/take_borrow require a media-backed Arena using "
+                "the original 256 KiB-block medium mode"
+            )
+        if type(self.blocks) is not int or not (
+            1 <= self.blocks <= MAX_MEDIA_BLOCKS
+        ):
+            raise ValueError(
+                f"media mode supports 1..{MAX_MEDIA_BLOCKS} 256 KiB blocks"
+            )
+
+    @staticmethod
+    def _offer_frame(message: dict[str, Any]) -> bytes:
+        body = json.dumps(
+            message, separators=(",", ":"), sort_keys=True
+        ).encode("utf-8")
+        if len(body) > _OFFER_FRAME_MAX:
+            raise ValueError("offer delivery frame is too large")
+        return struct.pack(">I", len(body)) + body
+
+    def _sweep_offer_rows(self, db: sqlite3.Connection) -> set[int]:
+        """Reap definitively dead delivery rows; return occupied tokens.
+
+        The deletes join the transaction the caller already opened.  Death
+        signals, strongest first: a taken delivery whose receiver lease is
+        missing or whose owner is a dead/zombie process; a pending delivery
+        whose local (process-wide registry) sender channel reports peer EOF;
+        or a pending delivery whose send never reached its durable "sent"
+        checkpoint and whose sender is gone.  A fully sent pending delivery
+        whose sender died stays occupied: its receiver may still claim it,
+        and release must not recycle the address early.  A pending delivery
+        without a conclusive death signal stays occupied as well.
+        """
+        rows = db.execute(
+            "SELECT delivery_id, token, phase, sent, sender_pid, sender_start, "
+            "peer_pid, peer_start FROM offer_borrows"
+        ).fetchall()
+        occupied: set[int] = set()
+        dead: list[str] = []
+        for (delivery_id, token, phase, sent, sender_pid, sender_start,
+             peer_pid, peer_start) in rows:
+            token = int(token)
+            if phase == "taken":
+                lease = db.execute(
+                    "SELECT pid, starttime FROM borrow_leases WHERE lease_id=?",
+                    (delivery_id,),
+                ).fetchone()
+                if lease is None or not Mutation.lease_is_alive(
+                    int(lease[0]), 0, int(lease[1] or 0)
+                ):
+                    dead.append(delivery_id)
+                    with self._offer_channels_lock:
+                        self._offer_channels.pop(delivery_id, None)
+                    continue
+                occupied.add(token)
+                continue
+
+            reaped = False
+            with self._offer_channels_lock:
+                channel = self._offer_channels.get(delivery_id)
+            if channel is not None and _socket_peer_closed(channel) is True:
+                dead.append(delivery_id)
+                with self._offer_channels_lock:
+                    self._offer_channels.pop(delivery_id, None)
+                reaped = True
+            if (
+                not reaped
+                and int(sent) == 0
+                and _owner_is_gone(int(sender_pid), int(sender_start or 0))
+            ):
+                # The frame never reached its durable "sent" checkpoint and
+                # the sender is gone: this is the ambiguous crash window the
+                # protocol allows to be rejected and released.  A fully sent
+                # delivery (sent=1) is never reaped because its sender died.
+                dead.append(delivery_id)
+                with self._offer_channels_lock:
+                    self._offer_channels.pop(delivery_id, None)
+                reaped = True
+            if not reaped:
+                occupied.add(token)
+        if dead:
+            db.executemany(
+                "DELETE FROM offer_borrows WHERE delivery_id=?",
+                [(delivery_id,) for delivery_id in dead],
+            )
+        return occupied
+
+    def _delete_offer_row(self, delivery_id: str, *,
+                          pending_only: bool = False) -> None:
+        try:
+            with closing(self.connect()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                if pending_only:
+                    db.execute(
+                        "DELETE FROM offer_borrows WHERE delivery_id=? "
+                        "AND phase='pending'",
+                        (delivery_id,),
+                    )
+                else:
+                    db.execute(
+                        "DELETE FROM offer_borrows WHERE delivery_id=?",
+                        (delivery_id,),
+                    )
+                db.commit()
+        except sqlite3.Error:
+            pass
+        with self._offer_channels_lock:
+            self._offer_channels.pop(delivery_id, None)
+
+    def _offer_watch(self, delivery_id: str, channel: Any) -> None:
+        """Reap a pending offer promptly when its receiver end closes.
+
+        A short select loop observes peer shutdown without holding any catalog
+        lock.  A locally closed channel (the caller closed its own end, as when
+        the sender process exits) is not peer closure: a successfully sent
+        delivery must keep occupying the address after its sender is gone.
+        """
+        try:
+            try:
+                while True:
+                    try:
+                        fd = channel.fileno()
+                    except Exception:
+                        return
+                    if fd is None or fd < 0:
+                        return
+                    try:
+                        readable, _writable, _excepted = select.select(
+                            [channel], [], [], _OFFER_WATCH_INTERVAL
+                        )
+                    except (OSError, ValueError):
+                        return
+                    if readable:
+                        try:
+                            peek = channel.recv(1, socket.MSG_PEEK)
+                        except OSError as exc:
+                            if exc.errno == errno.EBADF:
+                                return
+                            peek = b""
+                        if peek == b"":
+                            self._delete_offer_row(delivery_id, pending_only=True)
+                            return
+                        # No reverse protocol exists; unexpected bytes mean the
+                        # peer is alive, so keep watching.
+            except Exception:
+                # A watcher must never escape its daemon thread.
+                return
+        finally:
+            with self._offer_channels_lock:
+                if self._offer_channels.get(delivery_id) is channel:
+                    self._offer_channels.pop(delivery_id, None)
+
+    def offer_borrow(self, token: int | Extent, channel: Any) -> None:
+        """Deliver one exclusive borrow of a normal fixed media claim.
+
+        Persists a pending delivery in the shared catalog, sends the current
+        ``Extent`` together with this directory library's identity over the
+        caller-provided connected Unix stream ``channel``, and returns
+        ``None`` after the complete frame has been sent.  The two channel ends
+        are dedicated to this delivery and stay the caller's responsibility to
+        close; the library never transfers an endpoint to another process.
+        """
+        self._require_offerable_media()
+        if isinstance(token, Extent):
+            token = token.token
+        if type(token) is not int:
+            raise KeyError(token)
+
+        pid = os.getpid()
+        starttime = self._process_starttime(pid)
+        peer_pid, peer_start = _socket_peer_cred(channel)
+        delivery_id = uuid.uuid4().hex
+        now = time.time()
+
+        with closing(self.connect()) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                row = self._claim_row(db, token)
+                if row is None:
+                    raise KeyError(token)
+                _token_id, _owner, _start, _count, _alignment, movable, managed = row
+                if int(managed):
+                    raise ValueError(
+                        "managed extents cannot be delivered through offer_borrow"
+                    )
+                if int(movable):
+                    raise ValueError(
+                        "only ordinary fixed (non-movable) claims may be offered"
+                    )
+
+                offer_tokens = self._sweep_offer_rows(db)
+                if token in offer_tokens:
+                    raise Borrowed(
+                        f"extent token {token} already has a pending or claimed "
+                        "exclusive borrow delivery"
+                    )
+                lease_tokens = Mutation(db, self.blocks).active_borrow_tokens()
+                if token in lease_tokens:
+                    raise Borrowed(f"extent token {token} is currently borrowed")
+
+                db.execute(
+                    "INSERT INTO offer_borrows(delivery_id, token, lib_id, phase, "
+                    "sent, sender_pid, sender_start, peer_pid, peer_start, "
+                    "created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (delivery_id, token, self._lib_id, "pending", 0,
+                     pid, starttime, peer_pid, peer_start, now),
+                )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
+        with self._offer_channels_lock:
+            self._offer_channels[delivery_id] = channel
+
+        message = {
+            "fmt": _OFFER_FORMAT,
+            "lib": self._lib_id,
+            "delivery": delivery_id,
+            "token": token,
+            "extent": {
+                "token": int(row[0]),
+                "owner": row[1],
+                "start": int(row[2]),
+                "count": int(row[3]),
+                "alignment": int(row[4]),
+                "movable": bool(row[5]),
+                "managed": bool(row[6]),
+            },
+        }
+        frame = self._offer_frame(message)
+        try:
+            # sendall completes the whole framed message; a closed/reset peer
+            # surfaces as OSError (e.g. BrokenPipeError).
+            channel.sendall(frame)
+            with closing(self.connect()) as db:
+                db.execute(
+                    "UPDATE offer_borrows SET sent=1 WHERE delivery_id=?",
+                    (delivery_id,),
+                )
+                db.commit()
+        except BaseException:
+            # A failed send must leave no occupancy behind.
+            self._delete_offer_row(delivery_id)
+            raise
+
+        watcher = threading.Thread(
+            target=self._offer_watch, args=(delivery_id, channel),
+            name=f"arena-offer-watch-{delivery_id[:8]}", daemon=True,
+        )
+        watcher.start()
+
+    @contextmanager
+    def take_borrow(self, channel: Any) -> Iterator[Extent]:
+        """Receive an offered exclusive borrow and yield its current ``Extent``.
+
+        Reads the single framed delivery from the connected Unix stream
+        ``channel``, verifies it belongs to this directory library, and turns
+        the pending offer into a receiver-owned borrow lease for the duration
+        of the context.  Exiting the context -- normally or via an exception
+        -- releases the claim.  Killing the receiver process leaves a
+        PID/zombie-fenced lease that the next release reclaims immediately.
+        """
+        self._require_offerable_media()
+        try:
+            header = _socket_recv_exact(channel, 4)
+            length = struct.unpack(">I", header)[0]
+            if length == 0 or length > _OFFER_FRAME_MAX:
+                raise ValueError("invalid offer delivery frame length")
+            body = _socket_recv_exact(channel, length)
+            message = json.loads(body.decode("utf-8"))
+        except EOFError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                struct.error, ValueError) as exc:
+            raise ValueError(f"invalid offer delivery message: {exc}") from exc
+
+        if not isinstance(message, dict) or message.get("fmt") != _OFFER_FORMAT:
+            raise ValueError("channel does not carry an Arena borrow delivery")
+        if message.get("lib") != self._lib_id:
+            # A different catalog directory -- even one whose AUTOINCREMENT has
+            # the same token numbers -- must not consume this delivery.
+            raise ValueError(
+                "offer delivery belongs to a different Arena directory library"
+            )
+        try:
+            token = int(message["token"])
+            delivery_id = str(message["delivery"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("offer delivery message is missing identity") from exc
+
+        pid = os.getpid()
+        thread_id = threading.get_ident()
+        starttime = self._process_starttime(pid)
+        extent: Extent | None = None
+
+        with closing(self.connect()) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                row = self._claim_row(db, token)
+                if row is None:
+                    raise KeyError(token)
+                if int(row[6]) or int(row[5]):
+                    raise ValueError(
+                        "delivered claim is not an ordinary fixed claim"
+                    )
+                offer = db.execute(
+                    "SELECT phase, lib_id FROM offer_borrows "
+                    "WHERE delivery_id=?",
+                    (delivery_id,),
+                ).fetchone()
+                if offer is None or str(offer[1]) != self._lib_id:
+                    raise KeyError(delivery_id)
+                if str(offer[0]) != "pending":
+                    raise Borrowed(
+                        f"delivery {delivery_id} for token {token} is not pending"
+                    )
+                if token in Mutation(db, self.blocks).active_borrow_tokens():
+                    raise Borrowed(f"extent token {token} is already borrowed")
+
+                updated = db.execute(
+                    "UPDATE offer_borrows SET phase='taken', receiver_pid=?, "
+                    "receiver_start=?, taken_at=? "
+                    "WHERE delivery_id=? AND phase='pending'",
+                    (pid, starttime, time.time(), delivery_id),
+                )
+                if updated.rowcount != 1:
+                    raise Borrowed(
+                        f"delivery {delivery_id} for token {token} was already taken"
+                    )
+                # The delivery id doubles as the lease id so the existing
+                # PID-fenced lease reaping (now zombie-aware) covers a
+                # receiver killed inside the context.
+                db.execute(
+                    "INSERT INTO borrow_leases(lease_id, token, pid, thread_id, "
+                    "starttime, created_at) VALUES (?,?,?,?,?,?)",
+                    (delivery_id, token, pid, thread_id, starttime, time.time()),
+                )
+                db.commit()
+                extent = Extent(*row)
+            except BaseException:
+                db.rollback()
+                raise
+
+        assert extent is not None
+        try:
+            yield extent
+        finally:
+            try:
+                with closing(self.connect()) as db:
+                    db.execute(
+                        "DELETE FROM offer_borrows WHERE delivery_id=?",
+                        (delivery_id,),
+                    )
+                    db.execute(
+                        "DELETE FROM borrow_leases WHERE lease_id=?",
+                        (delivery_id,),
+                    )
+                    db.commit()
+            except sqlite3.Error:
+                # A dead/killed receiver leaves rows that the sweep and the
+                # zombie-aware lease reaper clean on the next occupancy check.
+                pass
+            with self._offer_channels_lock:
+                self._offer_channels.pop(delivery_id, None)
 
     def _has_managed_claims(self) -> bool:
         with closing(self.connect()) as db:
@@ -2482,7 +3046,10 @@ class Arena:
                     "SELECT token, owner, start, count, alignment, movable, managed "
                     "FROM claims ORDER BY token"
                 )]
-                mutation = Mutation(db, self.blocks, history=self.history)
+                mutation = Mutation(
+                    db, self.blocks, history=self.history,
+                    offer_sweep=self._sweep_offer_rows,
+                )
                 borrowed = mutation.active_borrow_tokens()
 
                 placement = self._solve_layout(target_blocks, claims, borrowed)

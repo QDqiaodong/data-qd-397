@@ -39,6 +39,68 @@ claim raises `Borrowed`.
 Without `media`, `Arena(path, blocks)` retains the original metadata-only
 behavior.
 
+## Exclusive borrow delivery over Unix sockets
+
+A scheduler process can hand one already-committed ordinary **fixed** media
+claim (a non-`movable`, non-`managed` claim on an `Arena` opened with a
+medium of 1–64 256 KiB blocks) to a job process that is not ready yet.  The
+delivery rides one caller-provided, connected `AF_UNIX SOCK_STREAM` socket;
+the two ends are dedicated to this single delivery and the caller closes
+them.  The library never passes the endpoint to another process.
+
+```python
+# Scheduler/dispatcher process:
+sender_end, receiver_end = socket.socketpair()   # or an established pair
+# ...give receiver_end to the job process by the caller's own fd hand-off...
+arena.offer_borrow(claim.token, sender_end)      # returns None; occupancy durable
+
+# Job process, later, on its own Arena opened against the same directory
+# library and the same medium:
+with job_arena.take_borrow(receiver_end) as extent:
+    media.write_at(extent.start * 256 * 1024, payload)
+    data = media.read_at(extent.start * 256 * 1024, 256 * 1024)
+```
+
+The wire frame is a length-prefixed JSON envelope carrying a durable
+per-catalog library id, the delivery id, the token and the current
+`Extent`.  The occupancy is a row in the shared SQLite catalog
+(`offer_borrows` plus a receiver-fenced `borrow_leases` row once taken), so
+it is visible to every process opening the same directory library:
+
+- `offer_borrow` returns `None` only after the pending delivery is durable
+  **and** the complete frame has been sent.  After that point the claim is
+  occupied before the receiver has read anything, and the occupancy survives
+  sudden exit of the sender.  A send that fails with `OSError` (for example
+  `BrokenPipeError` to an already-closed receiver) rolls the row back, so a
+  failed send leaves no occupancy.
+- Unknown tokens raise `KeyError`; a metadata-only Arena, a block count
+  outside 1–64, a `movable` or `managed` claim, or a malformed/foreign frame
+  raise `ValueError`.  A delivery envelope whose catalog id differs from this
+  Arena's directory library raises `ValueError` even when the other library
+  has a claim with the same token number.  An empty channel whose peer has
+  ended makes `take_borrow` raise `EOFError`.
+- While a delivery is pending or taken, ordinary `Arena.borrow(token)`,
+  another `offer_borrow(token, ...)` and a batch `release()` of that claim
+  raise `Borrowed`; `layout()` still lists the claim and every other claim
+  serves normally.  Each claim has at most one pending-or-taken delivery,
+  and a delivery cannot be created while an ordinary `borrow` lease is active.
+- The address is returned promptly without reopening the Arena or reaping a
+  dead holder: exiting the `take_borrow` context (including via an
+  exception) deletes the rows; a receiver closed before taking is detected
+  by a peer-EOF probe on the sender channel and by a daemon watcher in the
+  offering process; a receiver killed after taking leaves a PID-fenced lease
+  that the next occupancy check reclaims, treating a killed-but-unreaped
+  zombie (`/proc/<pid>/stat` state `Z`) as gone.  The next `release()` then
+  succeeds and the address can be re-allocated to a new token at the same
+  start.
+
+`test_offer_borrow.py` contains the contract tests and the end-to-end
+two-process acceptance (sender killed while the delivery is unread, a
+disjoint one-block allocation plus borrow write/read under four seconds,
+receiver take/write/read at the original address, SIGKILL of the receiver
+left as a zombie, immediate release and same-address re-allocation with a
+new token, and receiver-close-before-take release).
+
 ## Managed extents and frozen views
 
 Pass a second, exactly five-block history medium alongside the primary one:
