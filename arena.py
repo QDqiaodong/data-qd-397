@@ -52,6 +52,16 @@ class RebuildIncomplete(RuntimeError):
     """
 
 
+class CorruptStripe(RuntimeError):
+    """Both primary blocks of a guarded stripe are silently corrupt.
+
+    One corrupt block can be reconstructed from the other block and the
+    parity block.  Once both primary blocks fail their committed checksums
+    every read, write and scrub on that stripe raises this error without
+    touching either device; other stripes keep working normally.
+    """
+
+
 @dataclass(frozen=True)
 class Extent:
     token: int
@@ -196,8 +206,9 @@ class _FileMutex:
     device write never holds this mutex.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, label: str = "state") -> None:
         self.path = path
+        self.label = label
         self._fd: int | None = None
 
     def _owner(self) -> tuple[int, int] | None:
@@ -249,7 +260,7 @@ class _FileMutex:
                     continue
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"timed out waiting for rebuild state lock {self.path}"
+                        f"timed out waiting for {self.label} lock {self.path}"
                     )
                 time.sleep(0.02)
                 continue
@@ -655,6 +666,755 @@ class RebuildMedia:
             self._replacement.close()
 
     def __enter__(self) -> "RebuildMedia":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def _xor_blocks(left: bytes, right: bytes) -> bytes:
+    return (int.from_bytes(left, "big") ^ int.from_bytes(right, "big")).to_bytes(
+        len(left), "big"
+    )
+
+
+class GuardedMedia:
+    """Fixed-capacity medium with per-stripe parity and block CRC guards.
+
+    The object presents the same media protocol (``size``, ``read_at``,
+    ``write_at``, ``sync``, ``resize``) over a primary medium of an even
+    number of 256 KiB blocks (4 to 64).  Adjacent primary blocks form one
+    stripe; the redundancy medium holds one parity block per stripe plus
+    two spare blocks used as a two-slot rollback journal.  Parity is the
+    whole-block XOR of the stripe's two committed primary blocks.
+
+    A single silently corrupted primary block is reconstructed transparently
+    from the other block and the parity block: ``read_at`` returns committed
+    bytes without ever rewriting the primary device, while
+    :meth:`scrub` performs the durable repair at the block's original
+    address.  When both primary blocks of a stripe are corrupt every
+    read, write and scrub on that stripe raises :class:`CorruptStripe`
+    without modifying either device; other stripes are unaffected.
+
+    Each write is crash atomic.  The old block and old parity are staged in
+    the two spare slots before either committed copy changes; a process
+    killed before the write returns is rolled back (or, when nothing moved
+    yet, simply forgotten) on the next open, so a reopen always exposes the
+    complete old or the complete new interval.  The state document stores
+    CRCs and at most one journal descriptor, never device bytes, and the
+    state, lock and temp files together stay well below 128 KiB.
+    """
+
+    _FORMAT = "guarded-state/1"
+    _LOCK_SUFFIX = ".lock"
+    _TMP_SUFFIX = ".tmp"
+    # Journal phases.  ``staging`` means the spare slots may hold partial
+    # data only; ``staged`` means both spare slots are durable and any later
+    # interruption rolls the stripe back from them.
+    _J_STAGING = "staging"
+    _J_STAGED = "staged"
+
+    def __init__(
+        self,
+        state_path: str | os.PathLike[str],
+        primary: Any,
+        redundancy: Any,
+    ) -> None:
+        self.state_path = Path(os.fspath(state_path))
+        self._lock_path = os.fspath(self.state_path) + self._LOCK_SUFFIX
+        self._tmp_path = os.fspath(self.state_path) + self._TMP_SUFFIX
+        self._primary, self._primary_owned = self._coerce_device(primary)
+        self._redundancy, self._redund_owned = self._coerce_device(redundancy)
+        if self._primary is None or self._redundancy is None:
+            raise ValueError("GuardedMedia requires both media devices")
+
+        total = int(self._primary.size())
+        if total < 0 or total % BLOCK_SIZE:
+            raise ValueError("guarded primary size is not block aligned")
+        blocks = total // BLOCK_SIZE
+        if type(blocks) is not int or not (4 <= blocks <= MAX_MEDIA_BLOCKS):
+            raise ValueError(
+                "guarded primary must hold 4 to 64 256 KiB blocks"
+            )
+        if blocks % 2:
+            raise ValueError("guarded primary must hold an even block count")
+        self.blocks = blocks
+        self.groups = blocks // 2
+        expected_redundancy = (self.groups + 2) * BLOCK_SIZE
+        if int(self._redundancy.size()) != expected_redundancy:
+            raise ValueError(
+                "redundancy medium must hold one parity block per stripe "
+                "plus two spare blocks"
+            )
+        self.size_bytes = total
+        self._closed = False
+        self._state_mutex = _FileMutex(self._lock_path, label="guarded state")
+
+        state = self._load_state()
+        if state is None:
+            with self._state_mutex:
+                state = self._load_state()
+                if state is None:
+                    state = self._initialise()
+        self._validate_state(state)
+
+        # Reclaim a journal left by a process that died before its write
+        # returned.  A journal whose owner is still alive is left untouched;
+        # all lock files are PID-fenced as well.
+        journal = state.get("journal")
+        if isinstance(journal, dict) and not self._owner_alive(journal):
+            self._recover_dead_journal(journal)
+
+    # ------------------------------------------------------------------
+    # State document and locking helpers.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _coerce_device(device: Any) -> tuple[Any, bool]:
+        if isinstance(device, (str, os.PathLike)):
+            return FileMedia(os.fspath(device)), True
+        return device, False
+
+    def _fresh_state(self) -> dict[str, Any]:
+        return {
+            "format": self._FORMAT,
+            "blocks": self.blocks,
+            # One CRC32 per primary block and one per parity block, in
+            # address order.  No device bytes are ever stored here.
+            "block_crc": [0 for _ in range(self.blocks)],
+            "parity_crc": [0 for _ in range(self.groups)],
+            "journal": None,
+        }
+
+    def _initialise(self) -> dict[str, Any]:
+        # First attach: the medium is stopped and its content is complete.
+        # Derive the parity blocks from the existing primary bytes and make
+        # every checksum authoritative.  The spare slots start zero-filled.
+        block_crc: list[int] = []
+        parity_crc: list[int] = []
+        for block_index in range(self.blocks):
+            data = _read_exact(
+                self._primary, block_index * BLOCK_SIZE, BLOCK_SIZE
+            )
+            block_crc.append(zlib.crc32(data) & 0xFFFFFFFF)
+        for group in range(self.groups):
+            first = _read_exact(
+                self._primary, group * 2 * BLOCK_SIZE, BLOCK_SIZE
+            )
+            second = _read_exact(
+                self._primary, (group * 2 + 1) * BLOCK_SIZE, BLOCK_SIZE
+            )
+            parity = _xor_blocks(first, second)
+            _write_exact(self._redundancy, group * BLOCK_SIZE, parity)
+            parity_crc.append(zlib.crc32(parity) & 0xFFFFFFFF)
+        for slot in range(2):
+            offset = (self.groups + slot) * BLOCK_SIZE
+            _write_exact(self._redundancy, offset, b"\x00" * BLOCK_SIZE)
+        self._redundancy.sync()
+        state = self._fresh_state()
+        state["block_crc"] = block_crc
+        state["parity_crc"] = parity_crc
+        self._save_state(state)
+        return state
+
+    def _validate_state(self, state: Any) -> None:
+        if not isinstance(state, dict) or state.get("format") != self._FORMAT:
+            raise ValueError("invalid guarded state file")
+        if type(state.get("blocks")) is not int or state["blocks"] != self.blocks:
+            raise ValueError("guarded state block count does not match devices")
+        crcs = state.get("block_crc")
+        if not isinstance(crcs, list) or len(crcs) != self.blocks:
+            raise ValueError("guarded state block table is invalid")
+        parities = state.get("parity_crc")
+        if not isinstance(parities, list) or len(parities) != self.groups:
+            raise ValueError("guarded state parity table is invalid")
+        if not all(type(value) is int for value in crcs + parities):
+            raise ValueError("guarded state checksum table is invalid")
+        journal = state.get("journal")
+        if journal is not None and not isinstance(journal, dict):
+            raise ValueError("guarded state journal is invalid")
+
+    def _load_state(self) -> dict[str, Any] | None:
+        try:
+            with open(self.state_path, "rb") as handle:
+                raw = handle.read()
+        except FileNotFoundError:
+            return None
+        state = json.loads(raw.decode("utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("invalid guarded state file")
+        return state
+
+    def _save_state(self, state: dict[str, Any]) -> None:
+        # The caller holds the state mutex, so the fixed temporary name is
+        # safe.  Replace is atomic and the directory fsync makes the switch
+        # survive a host crash as well.
+        payload = (
+            json.dumps(state, separators=(",", ":"), sort_keys=True) + "\n"
+        ).encode("utf-8")
+        fd = os.open(
+            self._tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to guarded state temp file")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(self._tmp_path, self.state_path)
+        try:
+            directory_fd = os.open(
+                os.fspath(self.state_path.parent or "."), os.O_RDONLY
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+
+    @contextmanager
+    def _state_section(self) -> Iterator[dict[str, Any]]:
+        self._state_mutex.acquire()
+        try:
+            state = self._load_state()
+            if state is None:
+                raise RuntimeError("guarded state file disappeared")
+            yield state
+        finally:
+            self._state_mutex.release()
+
+    def _block_lock(self, block_index: int) -> _FileMutex:
+        return _FileMutex(
+            os.fspath(self.state_path) + f".b{block_index}.lock",
+            label=f"guarded block {block_index}",
+        )
+
+    def _group_lock(self, group: int) -> _FileMutex:
+        return _FileMutex(
+            os.fspath(self.state_path) + f".g{group}.lock",
+            label=f"guarded stripe {group}",
+        )
+
+    @staticmethod
+    def _process_starttime(pid: int) -> int:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            after_comm = stat[stat.rindex(")") + 2:].split()
+            return int(after_comm[19])
+        except (OSError, IndexError, ValueError):
+            return 0
+
+    @staticmethod
+    def _owner_alive_pid(pid: int, starttime: int) -> bool:
+        if pid == os.getpid():
+            return True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if starttime:
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                after_comm = stat[stat.rindex(")") + 2:].split()
+                if int(after_comm[19]) != starttime:
+                    return False
+            except (OSError, IndexError, ValueError):
+                return True
+        return True
+
+    def _owner_alive(self, journal: dict[str, Any]) -> bool:
+        try:
+            return self._owner_alive_pid(
+                int(journal["pid"]), int(journal.get("start", 0))
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _spare_offset(self, slot: int) -> int:
+        return (self.groups + slot) * BLOCK_SIZE
+
+    def _journal_group(self, journal: Any) -> int | None:
+        if not isinstance(journal, dict):
+            return None
+        try:
+            block_index = int(journal["block"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not 0 <= block_index < self.blocks:
+            return None
+        return block_index // 2
+
+    def _recover_dead_journal(self, journal: dict[str, Any]) -> None:
+        """Roll back (or discard) a journal whose owner process is gone.
+
+        Runs without the state mutex.  The dead owner's block and stripe
+        locks are reclaimed automatically by the PID-fenced ``_FileMutex``.
+        A ``staged`` journal always restores both the block and the parity
+        from the spare slots, which also repairs a torn parity write; a
+        ``staging`` journal never reached the first durable checkpoint, so
+        neither committed copy can have moved and it is forgotten.
+        """
+        group = self._journal_group(journal)
+        if group is None:
+            self._recover_locked(journal, -1, -1)
+            return
+        block_index = int(journal["block"])
+        with self._group_lock(group):
+            with self._block_lock(block_index):
+                self._recover_locked(journal, group, block_index)
+
+    def _recover_locked(
+        self, journal: dict[str, Any], group: int, block_index: int
+    ) -> None:
+        """Recovery core; callers already own the block and stripe locks."""
+        try:
+            slot_block = int(journal["slot_block"])
+            slot_parity = int(journal["slot_parity"])
+            phase = journal.get("phase")
+        except (KeyError, TypeError, ValueError):
+            phase = None
+
+        if phase == self._J_STAGED and group >= 0:
+            old_block = _read_exact(
+                self._redundancy,
+                self._spare_offset(slot_block),
+                BLOCK_SIZE,
+            )
+            old_parity = _read_exact(
+                self._redundancy,
+                self._spare_offset(slot_parity),
+                BLOCK_SIZE,
+            )
+            _write_exact(
+                self._primary, block_index * BLOCK_SIZE, old_block
+            )
+            self._primary.sync()
+            _write_exact(
+                self._redundancy, group * BLOCK_SIZE, old_parity
+            )
+            self._redundancy.sync()
+        with self._state_section() as state:
+            current = state.get("journal")
+            if isinstance(current, dict) and not self._owner_alive(current):
+                state["journal"] = None
+                self._save_state(state)
+
+    def _settle_group(self, group: int) -> None:
+        """Recover a dead journal touching this group before stripe I/O."""
+        state = self._load_state()
+        journal = state.get("journal") if state else None
+        if not isinstance(journal, dict) or self._owner_alive(journal):
+            return
+        if self._journal_group(journal) == group:
+            self._recover_dead_journal(journal)
+
+    def _claim_journal(self, block_index: int, group: int,
+                       timeout: float = 60.0) -> None:
+        """Publish this thread's write intent, waiting for the journal slot.
+
+        The two spare blocks hold exactly one rollback journal at a time, so
+        writes to different stripes serialize at this point (writes to one
+        block already serialize on its block lock).  A journal owned by a
+        live process is waited for; a journal left by a dead process is
+        rolled back first.  Callers hold the target block lock but no stripe
+        lock, so recovery can acquire every lock in the canonical order.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            deferred: dict[str, Any] | None = None
+            with self._state_section() as state:
+                journal = state.get("journal")
+                if journal is None:
+                    state["journal"] = {
+                        "block": block_index,
+                        "group": group,
+                        "slot_block": 0,
+                        "slot_parity": 1,
+                        "phase": self._J_STAGING,
+                        "pid": os.getpid(),
+                        "start": self._process_starttime(os.getpid()),
+                    }
+                    self._save_state(state)
+                    return
+                if not self._owner_alive(journal):
+                    deferred = journal
+            if deferred is not None:
+                self._recover_dead_journal(deferred)
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "timed out waiting for the guarded journal slot"
+                )
+            time.sleep(0.02)
+
+    # ------------------------------------------------------------------
+    # Stripe helpers.
+    # ------------------------------------------------------------------
+
+    def _read_primary_block(self, block_index: int) -> bytes:
+        return _read_exact(
+            self._primary, block_index * BLOCK_SIZE, BLOCK_SIZE
+        )
+
+    def _read_parity(self, group: int) -> bytes:
+        return _read_exact(self._redundancy, group * BLOCK_SIZE, BLOCK_SIZE)
+
+    def _consistent_parity(
+        self, group: int, state: dict[str, Any]
+    ) -> tuple[bytes, bool]:
+        """Return the stripe's currently consistent parity bytes.
+
+        A live writer in the ``staged`` phase is replacing the parity block,
+        so its on-disk bytes can transiently fail the committed CRC.  The
+        previous parity is safely staged in spare slot 1 for the duration of
+        the write, so fall back to that copy while the journal is owned by a
+        live process.  Returns ``(parity, healthy)``; ``healthy`` is False
+        only when no consistent copy can be established.
+        """
+        parity = self._read_parity(group)
+        if self._parity_healthy(group, parity, state):
+            return parity, True
+        journal = state.get("journal")
+        if isinstance(journal, dict) and self._owner_alive(journal):
+            try:
+                slot_parity = int(journal["slot_parity"])
+            except (KeyError, TypeError, ValueError):
+                return parity, False
+            staged_parity = _read_exact(
+                self._redundancy,
+                self._spare_offset(slot_parity),
+                BLOCK_SIZE,
+            )
+            if self._parity_healthy(group, staged_parity, state):
+                return staged_parity, True
+        return parity, False
+
+    def _recoverable_parity(
+        self, group: int, block_index: int
+    ) -> bytes:
+        """Resolve a usable parity block for a stripe.
+
+        The caller owns the block and stripe locks.  A torn parity left by a
+        dead writer is rolled back first; a parity transiently replaced by a
+        live writer is served from its staged previous copy.  Raises
+        :class:`CorruptStripe` when no consistent copy exists.
+        """
+        state = self._load_state()
+        parity, healthy = self._consistent_parity(group, state)
+        if healthy:
+            return parity
+        journal = state.get("journal")
+        if isinstance(journal, dict) and not self._owner_alive(journal):
+            self._recover_locked(journal, group, block_index)
+            state = self._load_state()
+            parity, healthy = self._consistent_parity(group, state)
+        if not healthy:
+            raise CorruptStripe(
+                f"parity of stripe {group} is not recoverable"
+            )
+        return parity
+
+    def _block_healthy(self, block_index: int, data: bytes,
+                       state: dict[str, Any]) -> bool:
+        return (
+            zlib.crc32(data) & 0xFFFFFFFF
+            == int(state["block_crc"][block_index])
+        )
+
+    def _parity_healthy(self, group: int, parity: bytes,
+                        state: dict[str, Any]) -> bool:
+        return (
+            zlib.crc32(parity) & 0xFFFFFFFF
+            == int(state["parity_crc"][group])
+        )
+
+    @staticmethod
+    def _check_range(offset: int, length: int, total: int) -> None:
+        if type(offset) is not int or type(length) is not int:
+            raise ValueError("offset and length must be integers")
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if offset + length > total:
+            raise ValueError("I/O range is outside the guarded medium")
+        if offset % BLOCK_SIZE + length > BLOCK_SIZE:
+            raise ValueError("I/O range crosses a 256 KiB block boundary")
+
+    # ------------------------------------------------------------------
+    # Media protocol.
+    # ------------------------------------------------------------------
+
+    def size(self) -> int:
+        return self.size_bytes
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        self._check_range(offset, size, self.size_bytes)
+        if size == 0:
+            return b""
+        block_index = offset // BLOCK_SIZE
+        group = block_index // 2
+        self._settle_group(group)
+
+        with self._block_lock(block_index):
+            state = self._load_state()
+            data = self._read_primary_block(block_index)
+            if self._block_healthy(block_index, data, state):
+                return data[offset % BLOCK_SIZE:offset % BLOCK_SIZE + size]
+
+            # Silent corruption: reconstruct the committed block from the
+            # partner block and the parity block.  The primary device is not
+            # rewritten by reads; scrub() performs the durable repair.
+            partner = block_index ^ 1
+            with self._group_lock(group):
+                state = self._load_state()
+                partner_data = self._read_primary_block(partner)
+                if not self._block_healthy(partner, partner_data, state):
+                    raise CorruptStripe(
+                        f"both primary blocks of stripe {group} are corrupt"
+                    )
+                parity = self._recoverable_parity(group, block_index)
+                recovered = _xor_blocks(partner_data, parity)
+                if (
+                    zlib.crc32(recovered) & 0xFFFFFFFF
+                    != int(state["block_crc"][block_index])
+                ):
+                    raise CorruptStripe(
+                        f"stripe {group} reconstruction failed its checksum"
+                    )
+                start = offset % BLOCK_SIZE
+                return recovered[start:start + size]
+
+    def _validate_stripe_for_write(
+        self, block_index: int, group: int, partner: int
+    ) -> tuple[bytes, bytes, bytes, dict[str, Any]]:
+        """Validate the stripe and return committed block, partner, parity.
+
+        Raises :class:`CorruptStripe` when both primary blocks are damaged or
+        the parity block cannot be recovered.  A dead writer's torn parity is
+        rolled back first; the caller owns the block and stripe locks.
+        """
+        state = self._load_state()
+        current = self._read_primary_block(block_index)
+        target_healthy = self._block_healthy(block_index, current, state)
+        partner_data = self._read_primary_block(partner)
+        partner_healthy = self._block_healthy(partner, partner_data, state)
+        if not target_healthy and not partner_healthy:
+            raise CorruptStripe(
+                f"both primary blocks of stripe {group} are corrupt"
+            )
+
+        parity = self._recoverable_parity(group, block_index)
+
+        if not target_healthy:
+            # Reconstruct this block's committed bytes so the write's
+            # read-modify-write starts from correct data; the repair itself
+            # becomes durable with the write below.
+            current = _xor_blocks(partner_data, parity)
+            if (
+                zlib.crc32(current) & 0xFFFFFFFF
+                != int(state["block_crc"][block_index])
+            ):
+                raise CorruptStripe(
+                    f"stripe {group} reconstruction failed its checksum"
+                )
+        elif not partner_healthy:
+            # The partner is corrupt but this block is healthy: derive the
+            # partner's committed bytes so the new parity covers both blocks.
+            partner_data = _xor_blocks(current, parity)
+            if (
+                zlib.crc32(partner_data) & 0xFFFFFFFF
+                != int(state["block_crc"][partner])
+            ):
+                raise CorruptStripe(
+                    f"stripe {group} reconstruction failed its checksum"
+                )
+        return current, partner_data, parity, state
+
+    def write_at(self, offset: int, data: Any) -> int:
+        payload = bytes(data)
+        self._check_range(offset, len(payload), self.size_bytes)
+        if not payload:
+            return 0
+        block_index = offset // BLOCK_SIZE
+        group = block_index // 2
+        partner = block_index ^ 1
+        start = offset % BLOCK_SIZE
+        end = start + len(payload)
+        self._settle_group(group)
+
+        # Same-block operations serialize on the block lock.
+        with self._block_lock(block_index):
+            # Phase 1: validate the stripe and snapshot its committed bytes.
+            with self._group_lock(group):
+                current, partner_data, parity, _ = (
+                    self._validate_stripe_for_write(
+                        block_index, group, partner
+                    )
+                )
+
+            # Phase 2: claim the single global journal slot.  No stripe lock
+            # is held here, so a dead writer's journal (including one on the
+            # partner block) can be recovered through the canonical lock
+            # order.  Writes to other stripes wait for this slot.
+            self._claim_journal(block_index, group)
+
+            # Phase 3: re-enter the stripe lock and re-validate.  A partner
+            # write that committed while this thread waited for the slot
+            # changed the parity, so refresh the snapshot before staging.
+            with self._group_lock(group):
+                current, partner_data, parity, _ = (
+                    self._validate_stripe_for_write(
+                        block_index, group, partner
+                    )
+                )
+
+                # Stage the complete old block and old parity in the two
+                # spare slots.  A kill here leaves a "staging" journal; the
+                # next open simply discards it because nothing committed
+                # moved yet.
+                _write_exact(
+                    self._redundancy, self._spare_offset(0), current
+                )
+                _write_exact(
+                    self._redundancy, self._spare_offset(1), parity
+                )
+                self._redundancy.sync()
+
+            new_block = current[:start] + payload + current[end:]
+            # ``partner_data`` holds the partner's committed bytes even when
+            # its primary copy is corrupt (it was reconstructed above).
+            new_parity = _xor_blocks(new_block, partner_data)
+
+            with self._state_section() as live_state:
+                journal = live_state.get("journal")
+                if not isinstance(journal, dict) or int(
+                    journal.get("block", -1)
+                ) != block_index:
+                    raise RuntimeError("guarded journal was replaced")
+                journal["phase"] = self._J_STAGED
+                self._save_state(live_state)
+
+            # Phase 4: parity lands before the primary bytes.  A kill at
+            # either device write is repaired on reopen by restoring both
+            # old copies from the spare slots.
+            _write_exact(
+                self._redundancy, group * BLOCK_SIZE, new_parity
+            )
+            self._redundancy.sync()
+            _write_exact(
+                self._primary, block_index * BLOCK_SIZE, new_block
+            )
+            self._primary.sync()
+
+            # Commit point: the new block and new parity are durable and
+            # mutually consistent; the journal is only bookkeeping now.
+            with self._state_section() as live_state:
+                live_state["block_crc"][block_index] = (
+                    zlib.crc32(new_block) & 0xFFFFFFFF
+                )
+                live_state["parity_crc"][group] = (
+                    zlib.crc32(new_parity) & 0xFFFFFFFF
+                )
+                live_state["journal"] = None
+                self._save_state(live_state)
+
+        return len(payload)
+
+    def scrub(self, block_index: Any) -> bool:
+        """Check one primary block and repair it when its CRC fails.
+
+        Returns ``False`` when the block already holds its committed bytes.
+        On corruption the block is reconstructed from its healthy partner
+        block and the stripe parity, then durably written back to the
+        block's original address; the method returns ``True``.  When both
+        primary blocks of the stripe are corrupt, or the parity cannot be
+        recovered, :class:`CorruptStripe` is raised and neither device is
+        modified.
+        """
+        if type(block_index) is not int or not (
+            0 <= block_index < self.blocks
+        ):
+            raise ValueError("block_index is outside the guarded medium")
+        group = block_index // 2
+        partner = block_index ^ 1
+        self._settle_group(group)
+
+        with self._block_lock(block_index):
+            state = self._load_state()
+            data = self._read_primary_block(block_index)
+            if self._block_healthy(block_index, data, state):
+                return False
+
+            # Reconstruct under the stripe lock so a concurrent write of the
+            # partner block cannot change the parity between the two reads.
+            with self._group_lock(group):
+                state = self._load_state()
+                partner_data = self._read_primary_block(partner)
+                if not self._block_healthy(partner, partner_data, state):
+                    raise CorruptStripe(
+                        f"both primary blocks of stripe {group} are corrupt"
+                    )
+                parity = self._recoverable_parity(group, block_index)
+                state = self._load_state()
+                recovered = _xor_blocks(partner_data, parity)
+                if (
+                    zlib.crc32(recovered) & 0xFFFFFFFF
+                    != int(state["block_crc"][block_index])
+                ):
+                    raise CorruptStripe(
+                        f"stripe {group} reconstruction failed its checksum"
+                    )
+
+            # The repair write happens outside the stripe lock: a write to
+            # the healthy partner block can proceed while this write is
+            # parked.  The block lock still serializes every operation on
+            # this block, and the reconstructed bytes remain the correct
+            # repair because partner writes only touch partner addresses and
+            # re-derive parity from a healthy copy of this block.
+            _write_exact(
+                self._primary, block_index * BLOCK_SIZE, recovered
+            )
+            self._primary.sync()
+            state = self._load_state()
+            if not self._block_healthy(
+                block_index, self._read_primary_block(block_index), state
+            ):
+                raise CorruptStripe(
+                    f"stripe {group} repair did not persist"
+                )
+            return True
+
+    def sync(self) -> None:
+        self._redundancy.sync()
+        self._primary.sync()
+
+    def resize(self, size: int) -> None:
+        if type(size) is not int or size < 0:
+            raise ValueError("resize size must be a non-negative integer")
+        if size != self.size_bytes:
+            raise ValueError(
+                "GuardedMedia has fixed capacity; only an equal-size resize "
+                "is allowed"
+            )
+        self._primary.resize(size)
+        self._redundancy.resize((self.groups + 2) * BLOCK_SIZE)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._primary_owned and self._primary is not None:
+            self._primary.close()
+        if self._redund_owned and self._redundancy is not None:
+            self._redundancy.close()
+
+    def __enter__(self) -> "GuardedMedia":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:

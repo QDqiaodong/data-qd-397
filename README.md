@@ -124,3 +124,59 @@ reopened = RebuildMedia("rebuild.state", None, new_media)  # replacement only
   borrowing fixed extents at their addresses; `Arena` metadata stays in its
   own SQLite catalog.
 
+## Checksum-guarded fixed media
+
+`GuardedMedia(state_path, primary, redundancy)` protects a fixed-capacity
+primary medium of an even number of 256 KiB blocks (4–64) against silent
+bit rot while keeping every job address valid. Adjacent primary blocks form
+one stripe; the redundancy medium holds one whole-block XOR parity block per
+stripe plus two spare blocks that back the crash journal:
+
+```python
+guarded = GuardedMedia("guarded.state", primary_media, redundancy_media)
+guarded.write_at(3 * 256 * 1024 + 512, payload)   # same media protocol
+data = guarded.read_at(offset, length)
+repaired = guarded.scrub(block_index)            # maintainer repair driver
+```
+
+- The first attach runs while the medium is stopped and its content is
+  complete: the wrapper derives parity from the primary blocks and records a
+  CRC32 for every primary block and every parity block. Later processes
+  reopen with the same state path and the same two devices. Apart from
+  faults, callers only mutate data through the wrapper while protected;
+  plain `FileMedia` and fixed-extent `Arena.borrow()` usage is unchanged.
+- Ordinary I/O is one intra-block byte interval; out-of-range or
+  block-crossing intervals raise `ValueError`, and only an equal-size
+  `resize()` is accepted. Device reads and writes may be short; the wrapper
+  completes the full interval and `write_at()` returns the requested byte
+  count only after the bytes are durable.
+- When one primary block silently diverges from its committed CRC,
+  `read_at()` reconstructs the committed bytes from the healthy partner
+  block and the stripe parity without rewriting the primary device.
+  `scrub(block_index)` returns `False` for a healthy block; for a damaged
+  block it reconstructs the bytes, durably writes them back at the block's
+  original address, and returns `True`. If both primary blocks of a stripe
+  are corrupt, reads, writes and scrub raise `CorruptStripe`, touch neither
+  device, and never block operations on the other stripes.
+- Each write is crash atomic. Before any committed byte changes, the old
+  block and old parity are staged in the two redundancy spare slots and the
+  state document records a PID-fenced journal; parity is synced first, then
+  the primary block, then the CRCs and journal release are committed. A
+  process that exits before the write returns is rolled back to the complete
+  old interval (or, when it died before staging finished, simply forgotten)
+  on the next open, so a reopen always shows the complete old or complete
+  new interval and the other block of the stripe keeps its last confirmed
+  content. The redundancy device needs no external corruption protection;
+  its interrupted writes are repaired from the journaled copies.
+- Block locks serialize operations on one block while a stripe lock guards
+  parity read-modify-write. A repair parked inside its primary write holds
+  the block lock but not the stripe lock, so another attached process can
+  write the healthy partner block, receive its receipt, and read the bytes
+  back without waiting for the repair; operations on the block under repair
+  wait. Repair and ordinary read/write results on one block are therefore
+  explainable by a single ordering.
+- The state document plus its lock and temp files stays well under
+  128 KiB in total at all times and stores CRCs plus at most one journal
+  descriptor — never device bytes.
+
+
