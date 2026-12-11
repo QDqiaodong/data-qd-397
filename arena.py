@@ -43,6 +43,15 @@ class ManagedExtent(RuntimeError):
     """Managed extent bytes are only reachable through managed APIs."""
 
 
+class RebuildIncomplete(RuntimeError):
+    """A replacement medium does not yet hold every confirmed block.
+
+    Raised by ``RebuildMedia.promote()`` while one or more blocks are not
+    takeover-ready, and by ``RebuildMedia(state_path, None, replacement)``
+    when the rebuild has not been promoted.
+    """
+
+
 @dataclass(frozen=True)
 class Extent:
     token: int
@@ -159,6 +168,497 @@ def _write_exact(media: Any, offset: int, data: bytes) -> None:
 
 def _block_mask(start: int, count: int) -> int:
     return ((1 << count) - 1) << start
+
+
+def _process_starttime(pid: int) -> int:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        after_comm = stat[stat.rindex(")") + 2:].split()
+        return int(after_comm[19])
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
+# Per-block state codes in the rebuild state document.
+_RB_PENDING = 0   # replacement has no current, durable copy of this block
+_RB_COPYING = 1  # a copy claim is in flight (or its owner was killed)
+_RB_READY = 2     # replacement holds the block's latest copied bytes
+
+
+class _FileMutex:
+    """Cross-process mutual exclusion via atomic ``O_CREAT|O_EXCL``.
+
+    ``flock``/POSIX record locks are not enforced on every work volume this
+    module may run on, so the lock is a tiny file whose exclusive creation is
+    atomic everywhere.  A lock left by a killed owner is reclaimed after the
+    owner's PID and process start time prove it is gone.  Critical sections
+    never perform device I/O, so a maintenance copy parked inside a short
+    device write never holds this mutex.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._fd: int | None = None
+
+    def _owner(self) -> tuple[int, int] | None:
+        try:
+            with open(self.path, "rb") as handle:
+                info = json.loads(handle.read().decode("utf-8"))
+            return int(info["pid"]), int(info.get("start", 0))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    @staticmethod
+    def _owner_alive(pid: int, starttime: int) -> bool:
+        if pid == os.getpid():
+            return True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if starttime:
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                after_comm = stat[stat.rindex(")") + 2:].split()
+                if int(after_comm[19]) != starttime:
+                    return False
+            except (OSError, IndexError, ValueError):
+                return True
+        return True
+
+    def acquire(self, timeout: float = 30.0) -> None:
+        payload = json.dumps(
+            {"pid": os.getpid(), "start": _process_starttime(os.getpid())},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fd = os.open(
+                    self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+            except FileExistsError:
+                owner = self._owner()
+                if owner is not None and not self._owner_alive(*owner):
+                    try:
+                        os.unlink(self.path)
+                    except FileNotFoundError:
+                        pass
+                    continue
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out waiting for rebuild state lock {self.path}"
+                    )
+                time.sleep(0.02)
+                continue
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write to rebuild lock file")
+                    view = view[written:]
+            except BaseException:
+                os.close(fd)
+                try:
+                    os.unlink(self.path)
+                except FileNotFoundError:
+                    pass
+                raise
+            self._fd = fd
+            return
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+
+    def __enter__(self) -> "_FileMutex":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+class RebuildMedia:
+    """Same-capacity online rebuild of a caller-owned medium pair.
+
+    The object implements the media protocol (``size``, ``read_at``,
+    ``write_at``, ``sync``, ``resize``) and additionally drives the rebuild
+    with :meth:`copy_next` and :meth:`promote`.
+
+    Before promotion every foreground byte is served from ``source``.  A
+    foreground write durably marks its block stale before touching the
+    source and publishes a new block version after the bytes are durable, so
+    a copied replacement block can never count as takeover progress once its
+    source block changed.  ``copy_next`` claims the smallest block that is
+    not ready, copies the whole 256 KiB block with short-transfer retries,
+    syncs the replacement and only then commits ``ready`` under the state
+    mutex.  ``promote`` atomically flips the durable switch once every block
+    is ready; afterwards all I/O routes to ``replacement`` and the source
+    device may be removed.  Reopening with ``source=None`` is valid only
+    after promotion.
+
+    The state document is a small atomic JSON file; together with its
+    temporary and lock files it stays far below 128 KiB and never contains
+    device data.
+    """
+
+    _FORMAT = "rebuild-state/1"
+    _LOCK_SUFFIX = ".lock"
+    _TMP_SUFFIX = ".tmp"
+
+    def __init__(
+        self,
+        state_path: str | os.PathLike[str],
+        source: Any,
+        replacement: Any,
+    ) -> None:
+        self.state_path = Path(os.fspath(state_path))
+        self._lock_path = os.fspath(self.state_path) + self._LOCK_SUFFIX
+        self._tmp_path = os.fspath(self.state_path) + self._TMP_SUFFIX
+        self._source, self._source_owned = self._coerce_device(source)
+        self._replacement, self._repl_owned = self._coerce_device(replacement)
+        if self._replacement is None:
+            raise ValueError("RebuildMedia requires a replacement device")
+
+        if self._source is not None:
+            source_size = int(self._source.size())
+            replacement_size = int(self._replacement.size())
+            if source_size != replacement_size:
+                raise ValueError(
+                    "source and replacement devices must have the same size"
+                )
+            total = source_size
+        else:
+            total = int(self._replacement.size())
+        if total < 0 or total % BLOCK_SIZE:
+            raise ValueError("rebuild device size is not block aligned")
+        blocks = total // BLOCK_SIZE
+        if type(blocks) is not int or not (
+            4 <= blocks <= MAX_MEDIA_BLOCKS
+        ):
+            raise ValueError(
+                "rebuild devices must hold 4 to 64 256 KiB blocks"
+            )
+        self.blocks = blocks
+        self.size_bytes = total
+        self._closed = False
+
+        state = self._load_state()
+        if state is None:
+            with _FileMutex(self._lock_path):
+                state = self._load_state()
+                if state is None:
+                    state = self._fresh_state()
+                    self._save_state(state)
+        if not isinstance(state, dict) or state.get("format") != self._FORMAT:
+            raise ValueError("invalid rebuild state file")
+        if type(state.get("blocks")) is not int or state["blocks"] != blocks:
+            raise ValueError("rebuild state block count does not match devices")
+        entries = state.get("blocks_state")
+        if not isinstance(entries, list) or len(entries) != blocks:
+            raise ValueError("rebuild state block table is invalid")
+        for entry in entries:
+            if not (
+                isinstance(entry, list)
+                and len(entry) == 3
+                and type(entry[0]) is int
+                and type(entry[1]) is int
+            ):
+                raise ValueError("rebuild state block table is invalid")
+
+        if not bool(state.get("promoted")) and self._source is None:
+            raise RebuildIncomplete(
+                "rebuild has not been promoted; reopen with the source device"
+            )
+
+    @staticmethod
+    def _coerce_device(device: Any) -> tuple[Any, bool]:
+        if device is None:
+            return None, False
+        if isinstance(device, (str, os.PathLike)):
+            return FileMedia(os.fspath(device)), True
+        return device, False
+
+    def _fresh_state(self) -> dict[str, Any]:
+        return {
+            "format": self._FORMAT,
+            "blocks": self.blocks,
+            "promoted": False,
+            # Each entry is [status, version, crc32-or-None].
+            "blocks_state": [
+                [_RB_PENDING, 0, None] for _ in range(self.blocks)
+            ],
+        }
+
+    def _load_state(self) -> dict[str, Any] | None:
+        try:
+            with open(self.state_path, "rb") as handle:
+                raw = handle.read()
+        except FileNotFoundError:
+            return None
+        state = json.loads(raw.decode("utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("invalid rebuild state file")
+        return state
+
+    def _save_state(self, state: dict[str, Any]) -> None:
+        # The caller holds the state mutex, so the fixed temporary name is
+        # safe.  Replace is atomic and the directory fsync makes the switch
+        # survive a host crash as well.
+        payload = (
+            json.dumps(state, separators=(",", ":"), sort_keys=True) + "\n"
+        ).encode("utf-8")
+        fd = os.open(
+            self._tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+        )
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to rebuild state temp file")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(self._tmp_path, self.state_path)
+        try:
+            directory_fd = os.open(
+                os.fspath(self.state_path.parent or "."), os.O_RDONLY
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+
+    @contextmanager
+    def _state_section(self) -> Iterator[dict[str, Any]]:
+        lock = _FileMutex(self._lock_path)
+        lock.acquire()
+        try:
+            state = self._load_state()
+            if state is None:
+                raise RuntimeError("rebuild state file disappeared")
+            yield state
+        finally:
+            lock.release()
+
+    def _promoted(self) -> bool:
+        state = self._load_state()
+        return bool(state is not None and state.get("promoted"))
+
+    def _active_device(self) -> Any:
+        if self._promoted():
+            return self._replacement
+        if self._source is None:
+            raise RebuildIncomplete("rebuild has not been promoted")
+        return self._source
+
+    @staticmethod
+    def _check_range(offset: int, length: int, total: int) -> None:
+        if type(offset) is not int or type(length) is not int:
+            raise ValueError("offset and length must be integers")
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative")
+        if offset + length > total:
+            raise ValueError("I/O range is outside the rebuild medium")
+        # Every ordinary I/O interval must live inside one 256 KiB block.
+        if offset % BLOCK_SIZE + length > BLOCK_SIZE:
+            raise ValueError(
+                "I/O range crosses a 256 KiB block boundary"
+            )
+
+    # ------------------------------------------------------------------
+    # Media protocol.
+    # ------------------------------------------------------------------
+
+    def size(self) -> int:
+        return self.size_bytes
+
+    def read_at(self, offset: int, size: int) -> bytes:
+        self._check_range(offset, size, self.size_bytes)
+        if size == 0:
+            return b""
+        return _read_exact(self._active_device(), offset, size)
+
+    def write_at(self, offset: int, data: Any) -> int:
+        payload = bytes(data)
+        self._check_range(offset, len(payload), self.size_bytes)
+        block = offset // BLOCK_SIZE
+
+        if self._promoted():
+            _write_exact(self._replacement, offset, payload)
+            self._replacement.sync()
+            return len(payload)
+
+        # Phase A: invalidate the block durably before any source byte moves.
+        # A promote running concurrently then observes this block as not
+        # ready instead of switching while this write is in flight.
+        route_to_replacement = False
+        with self._state_section() as state:
+            if bool(state.get("promoted")):
+                route_to_replacement = True
+            else:
+                entry = state["blocks_state"][block]
+                entry[0] = _RB_PENDING
+                self._save_state(state)
+
+        if route_to_replacement:
+            _write_exact(self._replacement, offset, payload)
+            self._replacement.sync()
+            return len(payload)
+
+        # The confirmed bytes land on the authoritative old device first.
+        _write_exact(self._source, offset, payload)
+        self._source.sync()
+
+        # Phase B: publish a fresh block version only after the bytes are
+        # durable.  A copy claimed at the old version can no longer commit
+        # its result as ready.
+        mirror_to_replacement = False
+        with self._state_section() as state:
+            if bool(state.get("promoted")):
+                # Promotion won the race after our source write; apply the
+                # confirmed interval to the now-authoritative replacement so
+                # removing the old device cannot lose it.
+                mirror_to_replacement = True
+            else:
+                entry = state["blocks_state"][block]
+                entry[0] = _RB_PENDING
+                entry[1] = int(entry[1]) + 1
+                self._save_state(state)
+
+        if mirror_to_replacement:
+            _write_exact(self._replacement, offset, payload)
+            self._replacement.sync()
+        return len(payload)
+
+    def sync(self) -> None:
+        self._active_device().sync()
+
+    def resize(self, size: int) -> None:
+        if type(size) is not int or size < 0:
+            raise ValueError("resize size must be a non-negative integer")
+        if size != self.size_bytes:
+            raise ValueError(
+                "RebuildMedia has fixed capacity; only an equal-size resize "
+                "is allowed"
+            )
+        self._active_device().resize(size)
+
+    # ------------------------------------------------------------------
+    # Rebuild driver.
+    # ------------------------------------------------------------------
+
+    def copy_next(self) -> bool:
+        """Copy the smallest block that is not takeover-ready.
+
+        Returns ``True`` when one block was copied in this call, ``False``
+        once every block is ready (or the rebuild is already promoted).
+        A block left ``copying`` by a killed maintenance process is selected
+        again and rewritten wholesale, which also repairs a half-written
+        replacement block.
+        """
+        with self._state_section() as state:
+            if bool(state.get("promoted")):
+                return False
+            entries = state["blocks_state"]
+            index = next(
+                (i for i, entry in enumerate(entries) if entry[0] != _RB_READY),
+                None,
+            )
+            if index is None:
+                return False
+            version = int(entries[index][1])
+            entries[index] = [_RB_COPYING, version, None]
+            self._save_state(state)
+
+        if self._source is None:
+            raise RebuildIncomplete(
+                "source device is unavailable before promotion"
+            )
+
+        # Device I/O happens outside the state mutex: a fault or a slow short
+        # write parked here must not block I/O on disjoint blocks or promote().
+        data = _read_exact(
+            self._source, index * BLOCK_SIZE, BLOCK_SIZE
+        )
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        _write_exact(
+            self._replacement, index * BLOCK_SIZE, data
+        )
+        self._replacement.sync()
+
+        with self._state_section() as state:
+            if bool(state.get("promoted")):
+                # Promotion cannot have committed while this block was still
+                # claimed as copying; the check keeps the terminal state
+                # untouched in the defensive case.
+                return False
+            entry = state["blocks_state"][index]
+            if entry[0] == _RB_COPYING and int(entry[1]) == version:
+                entry[0] = _RB_READY
+                entry[2] = crc
+                self._save_state(state)
+            # Otherwise a foreground write invalidated the claim (or another
+            # copier took it): leave the block non-ready so the next
+            # copy_next recopies the newer source bytes.
+        return True
+
+    def promote(self) -> bool:
+        """Switch service to the replacement once every block is ready.
+
+        Raises :class:`RebuildIncomplete` and keeps serving from the source
+        when any block is pending or still copying.  The promoted flag is
+        persisted atomically and survives process restart.  Idempotent.
+        """
+        self._replacement.sync()
+        with self._state_section() as state:
+            if bool(state.get("promoted")):
+                return True
+            missing = [
+                i
+                for i, entry in enumerate(state["blocks_state"])
+                if entry[0] != _RB_READY
+            ]
+            if missing:
+                raise RebuildIncomplete(
+                    "replacement is missing takeover-ready blocks: "
+                    + ", ".join(str(i) for i in missing)
+                )
+            state["promoted"] = True
+            state["promoted_at"] = time.time()
+            self._save_state(state)
+        return True
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._source_owned and self._source is not None:
+            self._source.close()
+        if self._repl_owned:
+            self._replacement.close()
+
+    def __enter__(self) -> "RebuildMedia":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
 
 class Mutation:

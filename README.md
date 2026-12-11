@@ -78,3 +78,49 @@ limit raises `NoSpace`; dropping a view releases its claims immediately. A
 view is not closed by process exit, and a claim it still covers cannot be
 released — `release()` raises `Borrowed`.
 
+## Online replacement rebuild
+
+`RebuildMedia(state_path, source, replacement)` wraps two caller-owned,
+equal-size devices of 4–64 fixed 256 KiB blocks and presents the same media
+protocol (`size()`, `read_at()`, `write_at()`, `sync()`, `resize()`). It lets a
+job keep reading and writing the old device while a maintainer copies blocks
+onto a same-capacity replacement:
+
+```python
+rebuild = RebuildMedia("rebuild.state", old_media, new_media)
+while rebuild.copy_next():   # one smallest not-ready block per call
+    pass
+rebuild.promote()            # switch the durable service point to new_media
+reopened = RebuildMedia("rebuild.state", None, new_media)  # replacement only
+```
+
+- Ordinary I/O is one intra-block byte interval; out-of-range or
+  block-crossing intervals raise `ValueError`. Device reads and writes may
+  be short; the wrapper completes the full interval and `write_at()` returns
+  the requested byte count only after the bytes are durable.
+- Before promotion every read is served from `source`. A write to a copied
+  block durably invalidates that block's takeover progress and publishes a
+  new block version after the source bytes are synced, so a stale
+  replacement copy can never count as ready. `copy_next()` always selects the
+  smallest block that is not ready, rewrites the whole block with short
+  transfer retries, syncs the replacement, and only then commits `ready`.
+- A copy parked inside a device write holds no state lock; other processes
+  can read and write disjoint blocks and receive receipts, while `promote()`
+  immediately raises `RebuildIncomplete` while any block is pending or still
+  copying (also while a slow copy is paused). A maintainer killed after a
+  short write leaves a `copying` claim and a possibly half-written
+  replacement block; a new process opening the same `state_path` resumes
+  `copy_next()`, rewrites that block wholesale, and finishes.
+- `promote()` is atomic and idempotent; its success is durable across
+  process reopen. After promotion every open object (including one created
+  before the switch) and every new object routes I/O to the replacement, so
+  the source may be disconnected. `RebuildMedia(state_path, None,
+  replacement)` is valid only after promotion and raises
+  `RebuildIncomplete` beforehand. A `resize()` other than the current fixed
+  capacity raises `ValueError`.
+- The state document plus its lock/temp files is a few KiB (well under
+  128 KiB) and stores block status, versions and CRCs only — never device
+  data. The job process can attach the rebuild medium to `Arena` and keep
+  borrowing fixed extents at their addresses; `Arena` metadata stays in its
+  own SQLite catalog.
+
