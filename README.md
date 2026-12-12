@@ -101,6 +101,66 @@ receiver take/write/read at the original address, SIGKILL of the receiver
 left as a zombie, immediate release and same-address re-allocation with a
 new token, and receiver-close-before-take release).
 
+## Offline block-delta delivery
+
+Two independent Arena/media workstations can exchange an updated ordered set
+of one to six ordinary fixed media claims.  Each side uses its own catalog
+and medium; the receiver never needs the sender's catalog or medium.
+
+```python
+# Receiver: ask for the current SHA-256 of every selected block.
+base = receiver.inventory([token_a, token_b])
+# base == ((hash_a0, ...), (hash_b0, ...)), in token/block delivery order.
+
+# Sender: base is the tuple returned by the receiver; sender tokens name the
+# source extents whose current blocks form the target in the same order.
+sender.pack_delta([token_a, token_b], base, "/path/to/delta.pkg")
+
+# Receiver: verify the baseline and install the target.
+receiver.apply_delta([token_a, token_b], "/path/to/delta.pkg")
+```
+
+Blocks remain 256 KiB and media capacities remain 1–64 blocks with the
+existing short-read/short-write conventions.  The three entry points validate
+an ordered list of one to six distinct integer tokens; unknown tokens raise
+`KeyError`, while duplicate tokens, `movable`/`managed` claims, metadata-only
+Arenas, bad grouping counts/digests and other parameter errors raise
+`ValueError`.  A package records the receiver baseline digests, target block
+digests, a compact reference map and at most two complete new block contents.
+Target blocks may refer to any matching baseline position, so blocks can be
+reordered across extents and one old content can be reused in several target
+positions.  Packing rejects more than two unique contents absent from the
+base or more than two unique base contents that disappear from the target
+with `NoSpace`; the generated package is at most 528 KiB.  An existing output
+path raises `FileExistsError`, and a failed pack leaves no final package.
+
+`apply_delta` first recognizes an already-installed target by its target
+digests and returns `None` without media writes.  Otherwise it checks every
+current block against the package baseline before creating a journal or
+writing media; any mismatch raises `DeltaBaseMismatch` with zero media writes.
+The catalog/token/owner/address/capacity rows are never changed and blocks
+outside the selected extents are untouched.  The package is only read and
+stays at its original path.
+
+Application uses a small SQLite operation journal plus one 256 KiB
+directory-local stage block when a reorder cycle needs a temporary copy.
+Each block copy is durable and its journal status is committed before the
+next operation.  If the receiving process dies mid-write, opening a new
+`Arena` recovers the journal by completing the immutable package plan; the
+reopened extents therefore expose either the complete old batch before
+recovery or the complete new batch after recovery.  A leftover old-state
+attempt can be retried with the same package.  The delta journal, run marker
+and stage together add only a few hundred KiB in the catalog directory (the
+acceptance budget is 1152 KiB including SQLite/WAL growth), excluding the
+original medium and delivery package.  Reapplying a completed package performs
+no medium writes.
+
+`test_delta.py` covers the 16-block/two-five-block rearrangement acceptance,
+package size, wrong-baseline rejection with a write-counting medium,
+idempotent retry, validation, `FileExistsError`, the new-content budget, and
+a subprocess killed after a partial block write followed by reopen,
+full-block verification, original-token borrow and retry.
+
 ## Managed extents and frozen views
 
 Pass a second, exactly five-block history medium alongside the primary one:

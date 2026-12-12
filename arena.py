@@ -9,6 +9,7 @@ require a full-copy staging file.
 from __future__ import annotations
 
 import errno
+import hashlib
 import heapq
 import json
 import os
@@ -34,6 +35,18 @@ MAX_SNAPSHOTS = 2
 MAX_OLD_BLOCKS = 3
 _JOB_ID = 1
 
+# Offline block-delta delivery.  A package carries the receiver's base
+# digests, a compact target reference map and at most two complete new
+# block contents.  The framing overhead is small enough that the complete
+# package remains at or below 528 KiB (two 256 KiB blocks plus header).
+DELTA_FORMAT = "arena-delta/1"
+DELTA_MAX_TOKENS = 6
+DELTA_MAX_NEW_KINDS = 2
+DELTA_MAX_VANISHED_KINDS = 2
+DELTA_PACKAGE_LIMIT = 528 * 1024
+_DELTA_MAGIC = b"ADLT1\x00"
+_DELTA_HEADER_LIMIT = 65536
+
 # Wire format for one exclusive-borrow delivery over a dedicated Unix stream
 # socket.  The frame is a big-endian uint32 length followed by one JSON object.
 _OFFER_FORMAT = "arena-offer/1"
@@ -58,6 +71,14 @@ class Borrowed(RuntimeError):
 
 class ManagedExtent(RuntimeError):
     """Managed extent bytes are only reachable through managed APIs."""
+
+
+class DeltaBaseMismatch(RuntimeError):
+    """A receiver block does not match the base digests in a delta package.
+
+    The check is performed before any medium write, so a rejected apply
+    leaves the receiver medium untouched.
+    """
 
 
 class RebuildIncomplete(RuntimeError):
@@ -122,6 +143,289 @@ class _Op:
     crc: int
     kind: str
     new_start: int
+
+
+@dataclass(frozen=True)
+class _DeltaPackage:
+    groups: tuple[int, ...]
+    base: tuple[tuple[str, ...], ...]
+    target: tuple[tuple[str, int], ...]
+    target_hashes: tuple[str, ...]
+    new_blocks: tuple[bytes, ...]
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _normalise_delta_tokens(tokens: Any) -> list[int]:
+    """Validate and flatten the ordered 1..6-token delivery list."""
+    if isinstance(tokens, (str, bytes, bytearray, memoryview)):
+        raise ValueError("delta tokens must be an ordered sequence of tokens")
+    try:
+        requested = list(tokens)
+    except TypeError as exc:
+        raise ValueError("delta tokens must be an ordered sequence") from exc
+    if not 1 <= len(requested) <= DELTA_MAX_TOKENS:
+        raise ValueError("delta delivery requires one to six distinct tokens")
+
+    result: list[int] = []
+    seen: set[int] = set()
+    for item in requested:
+        if isinstance(item, Extent):
+            token = item.token
+        elif type(item) is int and not isinstance(item, bool):
+            token = item
+        else:
+            raise ValueError("delta tokens must be integer Arena tokens")
+        if token in seen:
+            raise ValueError("delta tokens must be distinct")
+        seen.add(token)
+        result.append(token)
+    return result
+
+
+def _normalise_delta_base(
+    base: Any, group_counts: list[int]
+) -> tuple[tuple[tuple[str, ...], ...], tuple[str, ...]]:
+    if isinstance(base, (str, bytes, bytearray, memoryview)):
+        raise ValueError("delta base must be grouped block digests")
+    try:
+        groups = list(base)
+    except TypeError as exc:
+        raise ValueError("delta base must be grouped block digests") from exc
+    if len(groups) != len(group_counts):
+        raise ValueError("delta base group count does not match tokens")
+
+    normalised: list[tuple[str, ...]] = []
+    flattened: list[str] = []
+    for group, expected_count in zip(groups, group_counts):
+        if isinstance(group, (str, bytes, bytearray, memoryview)):
+            raise ValueError("each delta base group must be a sequence of digests")
+        try:
+            digests = list(group)
+        except TypeError as exc:
+            raise ValueError("each delta base group must be a sequence") from exc
+        if len(digests) != expected_count:
+            raise ValueError("delta base block count does not match an extent")
+        normalised_group: list[str] = []
+        for digest in digests:
+            if not isinstance(digest, str):
+                raise ValueError("delta base digests must be SHA-256 hex strings")
+            value = digest.lower()
+            if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+                raise ValueError("delta base digests must be SHA-256 hex strings")
+            normalised_group.append(value)
+            flattened.append(value)
+        normalised.append(tuple(normalised_group))
+    return tuple(normalised), tuple(flattened)
+
+
+def _build_delta_package(
+    group_counts: list[int],
+    base_groups: tuple[tuple[str, ...], ...],
+    references: list[tuple[str, int]],
+    target_hashes: list[str],
+    new_digests: list[str],
+    new_blocks: list[bytes],
+) -> bytes:
+    header = {
+        "fmt": DELTA_FORMAT,
+        "groups": list(group_counts),
+        "base": [list(group) for group in base_groups],
+        "target": [{"r": kind, "i": index} for kind, index in references],
+        "hashes": list(target_hashes),
+        "new": list(new_digests),
+    }
+    header_bytes = json.dumps(
+        header, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    if len(header_bytes) > _DELTA_HEADER_LIMIT:
+        raise ValueError("delta package header is too large")
+    payload = b"".join(new_blocks)
+    package = (
+        _DELTA_MAGIC
+        + struct.pack(">I", len(header_bytes))
+        + header_bytes
+        + payload
+    )
+    if len(package) > DELTA_PACKAGE_LIMIT:
+        raise NoSpace("delta package exceeds the 528 KiB delivery limit")
+    return package
+
+
+def _read_delta_package(path: str | os.PathLike[str]) -> _DeltaPackage:
+    package_path = Path(os.fspath(path))
+    try:
+        raw = package_path.read_bytes()
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"cannot read delta package: {exc}") from exc
+
+    if len(raw) > DELTA_PACKAGE_LIMIT:
+        raise ValueError("delta package exceeds the 528 KiB limit")
+
+    if len(raw) < len(_DELTA_MAGIC) + 4 or raw[: len(_DELTA_MAGIC)] != _DELTA_MAGIC:
+        raise ValueError("truncated or invalid delta package magic")
+    header_length = struct.unpack(
+        ">I", raw[len(_DELTA_MAGIC):len(_DELTA_MAGIC) + 4]
+    )[0]
+    header_start = len(_DELTA_MAGIC) + 4
+    if header_length > _DELTA_HEADER_LIMIT or len(raw) < header_start + header_length:
+        raise ValueError("truncated or invalid delta package header")
+    try:
+        header = json.loads(
+            raw[header_start:header_start + header_length].decode("utf-8")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid delta package header") from exc
+    if not isinstance(header, dict) or header.get("fmt") != DELTA_FORMAT:
+        raise ValueError("not an Arena delta package")
+
+    groups = header.get("groups")
+    base = header.get("base")
+    target = header.get("target")
+    new_digests = header.get("new")
+    if (
+        not isinstance(groups, list)
+        or not 1 <= len(groups) <= DELTA_MAX_TOKENS
+        or any(type(count) is not int or not 1 <= count <= MAX_MEDIA_BLOCKS
+               for count in groups)
+        or sum(groups) > MAX_MEDIA_BLOCKS
+    ):
+        raise ValueError("delta package interval counts are invalid")
+    total_blocks = sum(groups)
+
+    if not isinstance(base, list) or len(base) != len(groups):
+        raise ValueError("delta package base groups are invalid")
+    base_groups: list[tuple[str, ...]] = []
+    base_flat: list[str] = []
+    for group, count in zip(base, groups):
+        if not isinstance(group, list) or len(group) != count:
+            raise ValueError("delta package base block counts do not match")
+        normalized: list[str] = []
+        for digest in group:
+            if not isinstance(digest, str) or len(digest) != 64:
+                raise ValueError("delta package base digest is invalid")
+            value = digest.lower()
+            if any(c not in "0123456789abcdef" for c in value):
+                raise ValueError("delta package base digest is invalid")
+            normalized.append(value)
+            base_flat.append(value)
+        base_groups.append(tuple(normalized))
+
+    if not isinstance(target, list) or len(target) != total_blocks:
+        raise ValueError("delta package target block count does not match")
+    references: list[tuple[str, int]] = []
+    for entry in target:
+        if not isinstance(entry, dict):
+            raise ValueError("delta package target reference is invalid")
+        kind = entry.get("r")
+        index = entry.get("i")
+        if type(index) is not int or isinstance(index, bool):
+            raise ValueError("delta package target reference is invalid")
+        if kind == "b":
+            if not 0 <= index < total_blocks:
+                raise ValueError("delta package base reference is out of range")
+        elif kind == "n":
+            # The range is checked after the new-block table is validated.
+            pass
+        else:
+            raise ValueError("delta package target reference kind is invalid")
+        references.append((str(kind), index))
+
+    target_hashes_raw = header.get("hashes")
+    if not isinstance(target_hashes_raw, list) or len(target_hashes_raw) != total_blocks:
+        raise ValueError("delta package target digest list is invalid")
+    target_hashes: list[str] = []
+    for digest in target_hashes_raw:
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError("delta package target digest is invalid")
+        value = digest.lower()
+        if any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("delta package target digest is invalid")
+        target_hashes.append(value)
+
+    if not isinstance(new_digests, list) or not 0 <= len(new_digests) <= DELTA_MAX_NEW_KINDS:
+        raise ValueError("delta package new-block table is invalid")
+    for digest in new_digests:
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError("delta package new-block digest is invalid")
+        value = digest.lower()
+        if any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("delta package new-block digest is invalid")
+    new_count = len(new_digests)
+    for kind, index in references:
+        if kind == "n" and not 0 <= index < new_count:
+            raise ValueError("delta package new-block reference is out of range")
+
+    payload_start = header_start + header_length
+    payload = raw[payload_start:]
+    expected_payload = new_count * BLOCK_SIZE
+    if len(payload) != expected_payload:
+        raise ValueError("delta package is truncated or has trailing bytes")
+    new_blocks = tuple(
+        payload[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE]
+        for i in range(new_count)
+    )
+    for digest, block in zip(new_digests, new_blocks):
+        if _sha256_hex(block) != digest.lower():
+            raise ValueError("delta package new block failed its digest")
+
+    return _DeltaPackage(
+        groups=tuple(groups),
+        base=tuple(base_groups),
+        target=tuple(references),
+        target_hashes=tuple(target_hashes),
+        new_blocks=new_blocks,
+    )
+
+
+def _write_file_exclusive(path: Path, payload: bytes) -> None:
+    fd = os.open(os.fspath(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write to delta package")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        directory_fd = os.open(os.fspath(path.parent or "."), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        pass
+
+
+def _publish_delta_package(path: Path, payload: bytes) -> None:
+    """Publish a complete package without overwriting an existing path."""
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        _write_file_exclusive(temporary, payload)
+        try:
+            os.link(os.fspath(temporary), os.fspath(path))
+        except FileExistsError:
+            raise
+        try:
+            directory_fd = os.open(os.fspath(path.parent or "."), os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 class FileMedia:
@@ -1716,6 +2020,9 @@ class Arena:
         # Process-wide registry of sender channels (see _OFFER_CHANNELS).
         self._offer_channels = _OFFER_CHANNELS
         self._offer_channels_lock = _OFFER_CHANNELS_LOCK
+        # Serializes the three delta entry points on this Arena instance;
+        # the maintenance SQLite lock provides cross-process exclusion.
+        self._delta_thread_lock = threading.Lock()
 
         with closing(self.connect()) as db:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
@@ -1826,6 +2133,35 @@ class Arena:
                 );
                 CREATE INDEX IF NOT EXISTS idx_offer_borrows_token
                     ON offer_borrows(token);
+                CREATE TABLE IF NOT EXISTS delta_runs(
+                    id INTEGER PRIMARY KEY CHECK (id=1),
+                    run_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    pid INTEGER NOT NULL,
+                    starttime INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS delta_jobs(
+                    id INTEGER PRIMARY KEY CHECK (id=1),
+                    job_id TEXT NOT NULL,
+                    package_path TEXT NOT NULL,
+                    tokens_json TEXT NOT NULL,
+                    stage_path TEXT NOT NULL,
+                    pid INTEGER NOT NULL,
+                    starttime INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS delta_ops(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    src_json TEXT NOT NULL,
+                    dst_json TEXT NOT NULL,
+                    status INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(job_id, seq)
+                );
+                CREATE INDEX IF NOT EXISTS idx_delta_ops_job_seq
+                    ON delta_ops(job_id, seq);
                 """
             )
             self._migrate_claims(db)
@@ -2580,6 +2916,16 @@ class Arena:
                             time.sleep(0.02)
                             continue
 
+                        if db.execute(
+                            "SELECT 1 FROM delta_runs WHERE id=1 LIMIT 1"
+                        ).fetchone() is not None or db.execute(
+                            "SELECT 1 FROM delta_jobs WHERE id=1 LIMIT 1"
+                        ).fetchone() is not None:
+                            raise Borrowed(
+                                f"extent token {token} is unavailable while a "
+                                "delta delivery operation is active"
+                            )
+
                         if token in self._sweep_offer_rows(db):
                             raise Borrowed(
                                 f"extent token {token} has an outstanding "
@@ -2821,6 +3167,14 @@ class Arena:
                     raise ValueError(
                         "only ordinary fixed (non-movable) claims may be offered"
                     )
+                if db.execute(
+                    "SELECT 1 FROM delta_runs WHERE id=1 LIMIT 1"
+                ).fetchone() is not None or db.execute(
+                    "SELECT 1 FROM delta_jobs WHERE id=1 LIMIT 1"
+                ).fetchone() is not None:
+                    raise Borrowed(
+                        "Arena delta delivery operation is active"
+                    )
 
                 offer_tokens = self._sweep_offer_rows(db)
                 if token in offer_tokens:
@@ -2938,6 +3292,14 @@ class Arena:
                     raise ValueError(
                         "delivered claim is not an ordinary fixed claim"
                     )
+                if db.execute(
+                    "SELECT 1 FROM delta_runs WHERE id=1 LIMIT 1"
+                ).fetchone() is not None or db.execute(
+                    "SELECT 1 FROM delta_jobs WHERE id=1 LIMIT 1"
+                ).fetchone() is not None:
+                    raise Borrowed(
+                        "Arena delta delivery operation is active"
+                    )
                 offer = db.execute(
                     "SELECT phase, lib_id FROM offer_borrows "
                     "WHERE delivery_id=?",
@@ -2997,6 +3359,521 @@ class Arena:
                 pass
             with self._offer_channels_lock:
                 self._offer_channels.pop(delivery_id, None)
+
+    # ------------------------------------------------------------------
+    # Offline block-delta inventory, packing and crash-safe application.
+    # ------------------------------------------------------------------
+
+    def _require_delta_media(self) -> None:
+        self._require_offerable_media()
+
+    def _delta_stage_path(self) -> Path:
+        # Store an absolute stage location in the journal so a recovery
+        # process with the same catalog directory can find it even if its
+        # working directory differs from the original caller's.
+        return self.path.resolve().with_name(self.path.name + ".delta.stage")
+
+    def _reap_delta_runs(self, db: sqlite3.Connection) -> None:
+        rows = db.execute(
+            "SELECT run_id, pid, starttime FROM delta_runs"
+        ).fetchall()
+        dead = [
+            run_id
+            for run_id, pid, starttime in rows
+            if not Mutation.lease_is_alive(int(pid), 0, int(starttime or 0))
+        ]
+        if dead:
+            db.executemany(
+                "DELETE FROM delta_runs WHERE run_id=?",
+                [(run_id,) for run_id in dead],
+            )
+
+    @contextmanager
+    def _delta_section(self, operation: str) -> Iterator[None]:
+        """Serialize one delta entry point and mark it for ``borrow``.
+
+        The thread lock serializes calls on one Arena object; the maintenance
+        SQLite lock serializes catalog/media mutations across processes.  A
+        durable ``delta_runs`` row lets an ordinary borrow refuse to start
+        while a delta call is in progress.
+        """
+        self._require_delta_media()
+        with self._delta_thread_lock:
+            with self._maintenance_lock(True):
+                with closing(self.connect()) as db:
+                    self._recover_delta_jobs(db)
+
+                run_id = uuid.uuid4().hex
+                pid = os.getpid()
+                starttime = self._process_starttime(pid)
+                with closing(self.connect()) as db:
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        self._reap_delta_runs(db)
+                        if db.execute(
+                            "SELECT 1 FROM delta_runs WHERE id=1 LIMIT 1"
+                        ).fetchone() is not None:
+                            raise Borrowed("another delta operation is active")
+                        mutation = Mutation(
+                            db, self.blocks, history=self.history,
+                            offer_sweep=self._sweep_offer_rows,
+                        )
+                        occupied = mutation.active_borrow_tokens()
+                        occupied.update(self._sweep_offer_rows(db))
+                        if occupied:
+                            raise Borrowed(
+                                "a borrow or exclusive delivery is active on "
+                                "this Arena"
+                            )
+                        db.execute(
+                            "INSERT INTO delta_runs(id, run_id, operation, pid, "
+                            "starttime, created_at) VALUES (1, ?, ?, ?, ?, ?)",
+                            (run_id, operation, pid, starttime, time.time()),
+                        )
+                        db.commit()
+                    except BaseException:
+                        db.rollback()
+                        raise
+                try:
+                    yield
+                finally:
+                    try:
+                        with closing(self.connect()) as db:
+                            db.execute("DELETE FROM delta_runs WHERE id=1")
+                            db.commit()
+                    except sqlite3.Error:
+                        # A killed process leaves the PID-fenced marker; the
+                        # next delta section or Arena recovery reaps it.
+                        pass
+
+    def _delta_claims(self, tokens: list[int]) -> list[Extent]:
+        self._require_delta_media()
+        claims: list[Extent] = []
+        with closing(self.connect()) as db:
+            for token in tokens:
+                row = self._claim_row(db, token)
+                if row is None:
+                    raise KeyError(token)
+                extent = Extent(*row)
+                if extent.managed or extent.movable:
+                    raise ValueError(
+                        "delta delivery supports only ordinary fixed claims"
+                    )
+                if (
+                    type(extent.count) is not int
+                    or not 1 <= extent.count <= self.blocks
+                    or extent.start < 0
+                    or extent.start + extent.count > self.blocks
+                ):
+                    raise ValueError("delta extent geometry is outside the medium")
+                claims.append(extent)
+        return claims
+
+    def inventory(self, tokens: Any) -> tuple[tuple[str, ...], ...]:
+        """Return SHA-256 digests for every block of the selected extents.
+
+        The returned tuple follows ``tokens`` order; each inner tuple starts
+        at that extent's current address and contains one lowercase hex
+        digest per block.
+        """
+        requested = _normalise_delta_tokens(tokens)
+        with self._delta_section("inventory"):
+            claims = self._delta_claims(requested)
+            groups: list[tuple[str, ...]] = []
+            for extent in claims:
+                group: list[str] = []
+                for block_index in range(extent.count):
+                    data = _read_exact(
+                        self.media,
+                        (extent.start + block_index) * BLOCK_SIZE,
+                        BLOCK_SIZE,
+                    )
+                    group.append(_sha256_hex(data))
+                groups.append(tuple(group))
+            return tuple(groups)
+
+    def pack_delta(
+        self, tokens: Any, base: Any, path: str | os.PathLike[str]
+    ) -> None:
+        """Build a self-contained differential package at ``path``.
+
+        ``base`` is the grouped receiver inventory.  The selected sender
+        blocks in token/group order become the package target.  At most two
+        target-unique contents may be absent from the base and at most two
+        base-unique contents may disappear from the target.
+        """
+        requested = _normalise_delta_tokens(tokens)
+        try:
+            package_path = Path(os.fspath(path))
+        except TypeError as exc:
+            raise ValueError("delta package path must be a filesystem path") from exc
+
+        with self._delta_section("pack"):
+            claims = self._delta_claims(requested)
+            group_counts = [extent.count for extent in claims]
+            base_groups, base_flat = _normalise_delta_base(base, group_counts)
+            base_index_by_digest: dict[str, int] = {}
+            for index, digest in enumerate(base_flat):
+                base_index_by_digest.setdefault(digest, index)
+
+            target_blocks: list[bytes] = []
+            target_digests: list[str] = []
+            for extent in claims:
+                for block_index in range(extent.count):
+                    data = _read_exact(
+                        self.media,
+                        (extent.start + block_index) * BLOCK_SIZE,
+                        BLOCK_SIZE,
+                    )
+                    target_blocks.append(data)
+                    target_digests.append(_sha256_hex(data))
+
+            references: list[tuple[str, int]] = []
+            new_order: list[str] = []
+            new_index: dict[str, int] = {}
+            new_data: dict[str, bytes] = {}
+            for digest, data in zip(target_digests, target_blocks):
+                if digest in base_index_by_digest:
+                    references.append(("b", base_index_by_digest[digest]))
+                    continue
+                if digest not in new_index:
+                    if len(new_order) >= DELTA_MAX_NEW_KINDS:
+                        raise NoSpace(
+                            "a delta delivery may introduce at most two new "
+                            "block contents"
+                        )
+                    index = len(new_order)
+                    new_index[digest] = index
+                    new_order.append(digest)
+                    new_data[digest] = data
+                references.append(("n", new_index[digest]))
+
+            vanished = set(base_flat) - set(target_digests)
+            if len(vanished) > DELTA_MAX_VANISHED_KINDS:
+                raise NoSpace(
+                    "a delta delivery may make at most two base block "
+                    "contents disappear"
+                )
+
+            new_blocks = [new_data[digest] for digest in new_order]
+            package = _build_delta_package(
+                group_counts, base_groups, references, target_digests,
+                new_order, new_blocks
+            )
+            if os.path.lexists(package_path):
+                raise FileExistsError(os.fspath(package_path))
+            _publish_delta_package(package_path, package)
+        return None
+
+    def apply_delta(self, tokens: Any, path: str | os.PathLike[str]) -> None:
+        """Verify the receiver base and install a packaged delta target."""
+        requested = _normalise_delta_tokens(tokens)
+        try:
+            package_path = Path(os.fspath(path))
+        except TypeError as exc:
+            raise ValueError("delta package path must be a filesystem path") from exc
+
+        with self._delta_section("apply"):
+            claims = self._delta_claims(requested)
+            package = _read_delta_package(package_path)
+            if list(package.groups) != [extent.count for extent in claims]:
+                raise ValueError(
+                    "delta package interval or block counts do not match tokens"
+                )
+
+            addresses = [
+                extent.start + block_index
+                for extent in claims
+                for block_index in range(extent.count)
+            ]
+            current_blocks = [
+                _read_exact(self.media, block * BLOCK_SIZE, BLOCK_SIZE)
+                for block in addresses
+            ]
+            actual_digests = [_sha256_hex(block) for block in current_blocks]
+            base_flat = tuple(digest for group in package.base for digest in group)
+
+            # A completed delivery already has the target digests.  Check
+            # this before the baseline so reapplying the same immutable
+            # package is a read-only no-op.
+            if actual_digests == list(package.target_hashes):
+                return None
+
+            if actual_digests != list(base_flat):
+                raise DeltaBaseMismatch(
+                    "one or more receiver blocks do not match the package base"
+                )
+
+            target_blocks: list[bytes] = []
+            for reference, current in zip(package.target, current_blocks):
+                kind, index = reference
+                if kind == "b":
+                    target_blocks.append(current[index])
+                else:
+                    target_blocks.append(package.new_blocks[index])
+
+            dirty = [
+                index
+                for index, (current, target) in enumerate(
+                    zip(current_blocks, target_blocks)
+                )
+                if current != target
+            ]
+            operations = self._plan_delta_operations(addresses, package, dirty)
+            stage_path = self._delta_stage_path()
+            job_id = self._persist_delta_job(
+                requested, package_path, stage_path, operations
+            )
+            try:
+                with closing(self.connect()) as db:
+                    self._run_delta_operations(db, job_id, package, stage_path)
+                    self._finish_delta_job(db, job_id, stage_path)
+            except BaseException:
+                # Keep the immutable package, journal and stage in place.  A
+                # reopened Arena recovers the job; retrying this same call
+                # first performs that forward recovery.
+                raise
+        return None
+
+    @staticmethod
+    def _plan_delta_operations(
+        addresses: list[int], package: _DeltaPackage, dirty: list[int]
+    ) -> list[dict[str, Any]]:
+        """Build a restartable copy schedule using one 256 KiB stage block.
+
+        Each dirty target slot is one install operation.  A reader that
+        consumes a dirty source slot is ordered before the operation that
+        overwrites that source.  Dependency cycles are broken by backing up
+        one cycle block into the directory-local stage and reading that
+        backup for the cycle's final install.
+        """
+        dirty_set = set(dirty)
+        indegree = {index: 0 for index in dirty}
+        for job_index in dirty:
+            kind, source_index = package.target[job_index]
+            if kind == "b" and source_index in dirty_set:
+                # Edge job_index -> source_index: the reader must run before
+                # the install that overwrites the source slot.
+                indegree[source_index] += 1
+
+        ready = [index for index in dirty if indegree[index] == 0]
+        heapq.heapify(ready)
+        ordered: list[int] = []
+        while ready:
+            job_index = heapq.heappop(ready)
+            ordered.append(job_index)
+            kind, source_index = package.target[job_index]
+            if kind == "b" and source_index in dirty_set:
+                indegree[source_index] -= 1
+                if indegree[source_index] == 0:
+                    heapq.heappush(ready, source_index)
+
+        operations: list[dict[str, Any]] = []
+
+        def install_operation(job_index: int, source: dict[str, Any]) -> None:
+            operations.append({
+                "src": source,
+                "dst": {"loc": "media", "block": addresses[job_index]},
+            })
+
+        for job_index in ordered:
+            kind, source_index = package.target[job_index]
+            if kind == "b":
+                source = {"loc": "media", "block": addresses[source_index]}
+            else:
+                source = {"loc": "new", "index": source_index}
+            install_operation(job_index, source)
+
+        remaining = dirty_set - set(ordered)
+        visited: set[int] = set()
+        for start in sorted(remaining):
+            if start in visited:
+                continue
+            cycle: list[int] = []
+            current = start
+            while current not in visited:
+                visited.add(current)
+                cycle.append(current)
+                kind, source_index = package.target[current]
+                if kind != "b" or source_index not in dirty_set:
+                    raise RuntimeError("internal delta cycle planning error")
+                current = source_index
+
+            cycle_head = cycle[0]
+            operations.append({
+                "src": {"loc": "media", "block": addresses[cycle_head]},
+                "dst": {"loc": "stage"},
+            })
+            for position, job_index in enumerate(cycle):
+                if position == len(cycle) - 1:
+                    source = {"loc": "stage"}
+                else:
+                    source_index = package.target[job_index][1]
+                    source = {
+                        "loc": "media", "block": addresses[source_index]
+                    }
+                install_operation(job_index, source)
+
+        return operations
+
+    def _persist_delta_job(
+        self,
+        tokens: list[int],
+        package_path: Path,
+        stage_path: Path,
+        operations: list[dict[str, Any]],
+    ) -> str:
+        job_id = uuid.uuid4().hex
+        pid = os.getpid()
+        starttime = self._process_starttime(pid)
+        with closing(self.connect()) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("DELETE FROM delta_ops WHERE job_id IN ("
+                           "SELECT job_id FROM delta_jobs WHERE id=1)")
+                db.execute("DELETE FROM delta_jobs WHERE id=1")
+                db.execute(
+                    "INSERT INTO delta_jobs(id, job_id, package_path, "
+                    "tokens_json, stage_path, pid, starttime, created_at) "
+                    "VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_id, os.fspath(package_path.resolve()),
+                     json.dumps(tokens), os.fspath(stage_path),
+                     pid, starttime, time.time()),
+                )
+                db.executemany(
+                    "INSERT INTO delta_ops(job_id, seq, src_json, dst_json, "
+                    "status) VALUES (?, ?, ?, ?, 0)",
+                    [
+                        (job_id, seq, json.dumps(op["src"], sort_keys=True),
+                         json.dumps(op["dst"], sort_keys=True))
+                        for seq, op in enumerate(operations)
+                    ],
+                )
+                db.commit()
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except BaseException:
+                db.rollback()
+                raise
+        return job_id
+
+    def _delta_read_location(
+        self,
+        location: dict[str, Any],
+        package: _DeltaPackage,
+        stage_media: FileMedia | None,
+    ) -> bytes:
+        kind = location.get("loc")
+        if kind == "media":
+            return _read_exact(
+                self.media, int(location["block"]) * BLOCK_SIZE, BLOCK_SIZE
+            )
+        if kind == "new":
+            index = int(location["index"])
+            if not 0 <= index < len(package.new_blocks):
+                raise ValueError("delta new-block reference is out of range")
+            return package.new_blocks[index]
+        if kind == "stage":
+            if stage_media is None:
+                raise RuntimeError("delta stage medium is not open")
+            return _read_exact(stage_media, 0, BLOCK_SIZE)
+        raise ValueError("unsupported delta operation source")
+
+    def _delta_write_location(
+        self,
+        location: dict[str, Any],
+        data: bytes,
+        stage_media: FileMedia | None,
+    ) -> None:
+        kind = location.get("loc")
+        if kind == "media":
+            _write_exact(
+                self.media, int(location["block"]) * BLOCK_SIZE, data
+            )
+            self.media.sync()
+        elif kind == "stage":
+            if stage_media is None:
+                raise RuntimeError("delta stage medium is not open")
+            _write_exact(stage_media, 0, data)
+            stage_media.sync()
+        else:
+            raise ValueError("unsupported delta operation destination")
+
+    def _run_delta_operations(
+        self,
+        db: sqlite3.Connection,
+        job_id: str,
+        package: _DeltaPackage,
+        stage_path: Path,
+    ) -> None:
+        rows = db.execute(
+            "SELECT seq, src_json, dst_json, status FROM delta_ops "
+            "WHERE job_id=? ORDER BY seq",
+            (job_id,),
+        ).fetchall()
+        parsed_rows = [
+            (seq, json.loads(src_json), json.loads(dst_json), int(status))
+            for seq, src_json, dst_json, status in rows
+        ]
+        uses_stage = any(
+            source.get("loc") == "stage" or destination.get("loc") == "stage"
+            for _seq, source, destination, _status in parsed_rows
+        )
+        stage_media: FileMedia | None = None
+        if uses_stage:
+            stage_media = FileMedia(stage_path, 1)
+        try:
+            for seq, source, destination, status in parsed_rows:
+                if status:
+                    continue
+                data = self._delta_read_location(source, package, stage_media)
+                self._delta_write_location(destination, data, stage_media)
+                db.execute(
+                    "UPDATE delta_ops SET status=1 WHERE job_id=? AND seq=?",
+                    (job_id, seq),
+                )
+                db.commit()
+        finally:
+            if stage_media is not None:
+                stage_media.close()
+
+    def _finish_delta_job(
+        self, db: sqlite3.Connection, job_id: str, stage_path: Path
+    ) -> None:
+        # Every operation is durable and marked complete.  Remove the local
+        # stage before committing the job deletion; a crash in that narrow
+        # window is recovered by skipping all completed operations.
+        try:
+            stage_path.unlink()
+        except FileNotFoundError:
+            pass
+        db.execute("DELETE FROM delta_ops WHERE job_id=?", (job_id,))
+        db.execute("DELETE FROM delta_jobs WHERE id=1")
+        db.execute("DELETE FROM delta_runs WHERE id=1")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def _recover_delta_jobs(self, db: sqlite3.Connection) -> bool:
+        row = db.execute(
+            "SELECT job_id, package_path, stage_path FROM delta_jobs WHERE id=1"
+        ).fetchone()
+        if row is None:
+            self._reap_delta_runs(db)
+            db.commit()
+            return False
+        job_id, package_text, stage_text = row
+        package = _read_delta_package(Path(package_text))
+        stage_path = Path(stage_text)
+        self._run_delta_operations(db, job_id, package, stage_path)
+        try:
+            stage_path.unlink()
+        except FileNotFoundError:
+            pass
+        db.execute("DELETE FROM delta_ops WHERE job_id=?", (job_id,))
+        db.execute("DELETE FROM delta_jobs WHERE id=1")
+        db.execute("DELETE FROM delta_runs WHERE id=1")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return True
 
     def _has_managed_claims(self) -> bool:
         with closing(self.connect()) as db:
@@ -3368,6 +4245,10 @@ class Arena:
             recovered_managed = False
             if self.history is not None:
                 recovered_managed = self._recover_managed(db)
+            # A delta apply killed mid-write is rolled forward from its
+            # immutable package and journal before ordinary reads can see a
+            # torn selected block.
+            self._recover_delta_jobs(db)
             job = db.execute(
                 "SELECT target_blocks, phase, plan_json, old_blocks FROM shrink_jobs "
                 "WHERE id=?", (_JOB_ID,)
